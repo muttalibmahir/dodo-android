@@ -856,6 +856,7 @@ class DodoOverlayController(private val service: AccessibilityService) {
         val text = promptInput?.text?.toString()?.trim().orEmpty()
         if (text.isNotEmpty()) {
             promptInput?.setText("")
+            DodoStateBus.pushLiveEvent(AgentPhase.USER_PROMPT, text)
             DodoStateBus.emitCommand(UserCommandEvent.SubmitPrompt(text = text, fromVoice = false))
         }
         // Auto-collapse back to the unobtrusive floating button after submitting

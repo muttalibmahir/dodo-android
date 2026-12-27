@@ -85,6 +85,9 @@ fun PermissionsSetupScreen(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                DodoStateBus.setAccessibilityEnabled(
+                    com.dodo.agent.accessibility.DodoAccessibilityService.isServiceEnabledInSystem(context)
+                )
                 hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
                     PackageManager.PERMISSION_GRANTED
                 hasNotifications = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||

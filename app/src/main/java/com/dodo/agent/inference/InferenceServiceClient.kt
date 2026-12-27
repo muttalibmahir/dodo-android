@@ -11,21 +11,25 @@ import com.dodo.agent.model.ActionProposal
 import com.dodo.agent.model.ScreenObservation
 import com.dodo.agent.model.SwipeDirection
 import com.dodo.agent.model.ThermalProfile
+import com.dodo.agent.storage.DodoPreferences
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Bound client to the isolated `:inference` process with:
- *  - Zero-LLM local fast intent router (<50 ms, zero heat)
- *  - Auto-rebind if Android's `lmkd` ever evicts `:inference`
- *  - Explicit memory lifecycle controls (vision unload, KV clear, idle weight eviction)
+ * Bound client to the isolated `:inference` process.
+ * All Binder IPC calls run strictly on `Dispatchers.IO` so the Android Main thread never blocks.
  */
 class InferenceServiceClient(
     private val context: Context,
     private val governor: ThermalMemoryGovernor,
-    private val preferences: com.dodo.agent.storage.DodoPreferences? = null,
+    private val preferences: DodoPreferences? = null,
 ) {
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val remoteRef = AtomicReference<IDodoInferenceService?>(null)
     private var bound = false
 
@@ -33,7 +37,7 @@ class InferenceServiceClient(
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val stub = IDodoInferenceService.Stub.asInterface(service)
             remoteRef.set(stub)
-            applyConfiguredModel(stub)
+            ioScope.launch { applyConfiguredModel(stub) }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -44,7 +48,9 @@ class InferenceServiceClient(
     }
 
     fun reloadSelectedModel() {
-        remoteRef.get()?.let { applyConfiguredModel(it) }
+        ioScope.launch {
+            remoteRef.get()?.let { applyConfiguredModel(it) }
+        }
     }
 
     private fun applyConfiguredModel(stub: IDodoInferenceService) {
@@ -64,7 +70,9 @@ class InferenceServiceClient(
     fun bind() {
         if (!bound) {
             val intent = Intent(context, InferenceEngineService::class.java)
-            bound = context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+            bound = runCatching {
+                context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+            }.getOrDefault(false)
         }
     }
 
@@ -74,14 +82,18 @@ class InferenceServiceClient(
             bound = false
             remoteRef.set(null)
         }
+        ioScope.cancel()
     }
 
     /**
-     * Zero-LLM deterministic fast path for trivial commands — saves battery & avoids waking the VLM.
+     * Zero-LLM deterministic fast path for clear single-step local commands (<50 ms, zero heat).
+     * Multi-step commands containing " and " / " then " fall through to the planner loop.
      */
     fun tryFastLocalRoute(goal: String, obs: ScreenObservation, stepIndex: Int): ActionProposal? {
         if (stepIndex > 0) return null
         val lower = goal.trim().lowercase()
+        if (lower.contains(" and ") || lower.contains(" then ")) return null
+
         return when {
             lower in setOf("go back", "back") -> ActionProposal(
                 kind = ActionKind.BACK,
@@ -99,7 +111,15 @@ class InferenceServiceClient(
                 humanReadableSummary = "Go to Home screen",
                 spokenUpdate = "Going home.",
             )
-            lower in setOf("scroll down", "swipe up") -> ActionProposal(
+            lower in setOf("recent apps", "recents", "app switcher") -> ActionProposal(
+                kind = ActionKind.RECENTS,
+                sourceFrameId = obs.frameId,
+                displayGeneration = obs.displayGeneration,
+                steeringRevision = obs.steeringRevision,
+                humanReadableSummary = "Open recent apps",
+                spokenUpdate = "Opening recent apps.",
+            )
+            lower in setOf("scroll down", "swipe up", "page down") -> ActionProposal(
                 kind = ActionKind.SWIPE,
                 sourceFrameId = obs.frameId,
                 displayGeneration = obs.displayGeneration,
@@ -108,7 +128,7 @@ class InferenceServiceClient(
                 humanReadableSummary = "Scroll down",
                 spokenUpdate = "Scrolling down.",
             )
-            lower in setOf("scroll up", "swipe down") -> ActionProposal(
+            lower in setOf("scroll up", "swipe down", "page up") -> ActionProposal(
                 kind = ActionKind.SWIPE,
                 sourceFrameId = obs.frameId,
                 displayGeneration = obs.displayGeneration,
@@ -117,8 +137,24 @@ class InferenceServiceClient(
                 humanReadableSummary = "Scroll up",
                 spokenUpdate = "Scrolling up.",
             )
-            Regex("""^(?:open|launch)\s+([a-z0-9 ._-]+)$""").matches(lower) -> {
-                val app = Regex("""^(?:open|launch)\s+([a-z0-9 ._-]+)$""").find(lower)!!.groupValues[1].trim()
+            lower in setOf("swipe left", "next page") -> ActionProposal(
+                kind = ActionKind.SWIPE,
+                sourceFrameId = obs.frameId,
+                displayGeneration = obs.displayGeneration,
+                steeringRevision = obs.steeringRevision,
+                swipeDirection = SwipeDirection.LEFT,
+                humanReadableSummary = "Swipe left",
+            )
+            lower in setOf("swipe right", "previous page") -> ActionProposal(
+                kind = ActionKind.SWIPE,
+                sourceFrameId = obs.frameId,
+                displayGeneration = obs.displayGeneration,
+                steeringRevision = obs.steeringRevision,
+                swipeDirection = SwipeDirection.RIGHT,
+                humanReadableSummary = "Swipe right",
+            )
+            Regex("""^(?:open|launch|start)\s+([a-z0-9 ._-]+)$""").matches(lower) -> {
+                val app = Regex("""^(?:open|launch|start)\s+([a-z0-9 ._-]+)$""").find(lower)!!.groupValues[1].trim()
                 ActionProposal(
                     kind = ActionKind.OPEN_APP,
                     sourceFrameId = obs.frameId,
@@ -142,13 +178,9 @@ class InferenceServiceClient(
         val remote = remoteRef.get()
         if (remote == null) {
             bind()
-            return@withContext ActionProposal(
-                kind = ActionKind.WAIT,
-                sourceFrameId = obs.frameId,
-                displayGeneration = obs.displayGeneration,
-                steeringRevision = obs.steeringRevision,
-                humanReadableSummary = "Warming up on-device engine…",
-            )
+            // Run immediate lightweight local fallback so commands still work while :inference warms up
+            val fallbackOpcode = LocalTreeHeuristicPlanner.plan(goal, compactHistory, obs.toCompactPromptText())
+            return@withContext ActionOpcodeParser.parse(fallbackOpcode, obs)
         }
 
         val maxTokens = when (thermalProfile) {
@@ -167,27 +199,31 @@ class InferenceServiceClient(
                 maxTokens,
                 thermalProfile.name,
             )
-        }.getOrElse { "WAIT()" }
+        }.getOrElse {
+            LocalTreeHeuristicPlanner.plan(goal, compactHistory, obs.toCompactPromptText())
+        }
 
         ActionOpcodeParser.parse(opcode, obs)
     }
 
     fun abortActiveDecode() {
-        runCatching { remoteRef.get()?.abortActiveDecode() }
+        ioScope.launch { runCatching { remoteRef.get()?.abortActiveDecode() } }
     }
 
     fun unloadVisionEncoder() {
-        runCatching { remoteRef.get()?.unloadVisionEncoder() }
+        ioScope.launch { runCatching { remoteRef.get()?.unloadVisionEncoder() } }
     }
 
     fun clearNonPinnedKvCache() {
-        runCatching { remoteRef.get()?.clearNonPinnedKvCache() }
+        ioScope.launch { runCatching { remoteRef.get()?.clearNonPinnedKvCache() } }
     }
 
     fun unloadAllWeights() {
-        runCatching {
-            remoteRef.get()?.unloadAllWeights()
-            DodoStateBus.updateState { it.copy(activeModelId = "unloaded (idle)") }
+        ioScope.launch {
+            runCatching {
+                remoteRef.get()?.unloadAllWeights()
+                DodoStateBus.updateState { it.copy(activeModelId = "unloaded (idle)") }
+            }
         }
     }
 }

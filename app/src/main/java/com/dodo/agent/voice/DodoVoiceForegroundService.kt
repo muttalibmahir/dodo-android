@@ -186,13 +186,17 @@ class DodoVoiceForegroundService : Service() {
         const val ACTION_SHUTDOWN = "com.dodo.agent.ACTION_SHUTDOWN"
 
         fun start(context: Context) {
-            val intent = Intent(context, DodoVoiceForegroundService::class.java)
-            ContextCompat.startForegroundService(context, intent)
+            runCatching {
+                val intent = Intent(context, DodoVoiceForegroundService::class.java)
+                ContextCompat.startForegroundService(context, intent)
+            }
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, DodoVoiceForegroundService::class.java).setAction(ACTION_SHUTDOWN)
-            context.startService(intent)
+            runCatching {
+                val intent = Intent(context, DodoVoiceForegroundService::class.java).setAction(ACTION_SHUTDOWN)
+                context.startService(intent)
+            }
         }
     }
 }

@@ -13,24 +13,28 @@ import com.dodo.agent.model.ScreenObservation
 import com.dodo.agent.model.UiNodeSnapshot
 import com.dodo.agent.model.UiRect
 import com.dodo.agent.safety.SafetyPolicyGate
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
 /**
- * Hybrid perception engine:
+ * Crash-safe hybrid perception engine:
  *  - Fast path: pruned AccessibilityNodeInfo tree (sanitized & PII-redacted)
- *  - Visual escalation: API 30+ AccessibilityService.takeScreenshot() downscaled via TileBudgetScaler
+ *  - Visual escalation: rate-limited API 30+ AccessibilityService.takeScreenshot() processed off-main-thread
  */
 class ScreenPerceptionEngine(
     private val service: AccessibilityService,
     private val inputGuard: InputGuard,
 ) {
     private val screenshotExecutor = Executors.newSingleThreadExecutor()
+    private val lastScreenshotElapsedMs = AtomicLong(0L)
 
-    // Node lookup table scoped to the latest observation's displayGeneration
     private val cachedNodeBounds = ConcurrentHashMap<Int, UiRect>()
     private val cachedViewIds = ConcurrentHashMap<Int, String?>()
     private val cachedLabels = ConcurrentHashMap<Int, String>()
@@ -38,18 +42,17 @@ class ScreenPerceptionEngine(
     suspend fun captureObservation(
         includeScreenshot: Boolean,
         maxVisualTiles: Int = 128,
-    ): ScreenObservation {
+    ): ScreenObservation = withContext(Dispatchers.Default) {
         val frameId = inputGuard.nextFrameId()
         val displayGen = inputGuard.currentDisplayGeneration()
         val steeringRev = inputGuard.currentSteeringRevision()
         val nowMs = SystemClock.elapsedRealtime()
 
-        val root = service.rootInActiveWindow
-        val packageName = root?.packageName?.toString().orEmpty()
+        val root = runCatching { service.rootInActiveWindow }.getOrNull()
+        val packageName = runCatching { root?.packageName?.toString().orEmpty() }.getOrDefault("")
 
         if (packageName.isNotBlank() && SafetyPolicyGate.isPackageBlocked(packageName)) {
-            root?.recycle()
-            return ScreenObservation(
+            return@withContext ScreenObservation(
                 frameId = frameId,
                 displayGeneration = displayGen,
                 steeringRevision = steeringRev,
@@ -70,21 +73,25 @@ class ScreenPerceptionEngine(
 
         if (root != null) {
             val idCounter = intArrayOf(1)
-            traverseNode(root, snapshots, idCounter) { focused ->
-                focusedText = focused
+            runCatching {
+                traverseNode(root, snapshots, idCounter) { focused ->
+                    focusedText = focused
+                }
             }
-            root.recycle()
         }
 
-        val shouldCapturePixels = includeScreenshot || snapshots.count { it.isClickable || it.isEditable } < 2
+        // Only capture screenshots when explicitly requested (avoids rate-limit errors & main-thread jank)
         var tileMeta: FrameTileMetadata? = null
         var jpegBytes: ByteArray? = null
         var secureFlagDetected = false
 
-        if (shouldCapturePixels) {
-            val bmp = takeScreenshotApi30()
+        val canTakeScreenshot = includeScreenshot &&
+            (nowMs - lastScreenshotElapsedMs.get() >= MIN_SCREENSHOT_INTERVAL_MS)
+
+        if (canTakeScreenshot) {
+            lastScreenshotElapsedMs.set(nowMs)
+            val bmp = withTimeoutOrNull(1800L) { takeScreenshotApi30() }
             if (bmp == null) {
-                // On Android, FLAG_SECURE or rapid rate-limiting can return null/error
                 secureFlagDetected = packageName.isNotBlank() && snapshots.isEmpty()
             } else {
                 try {
@@ -106,13 +113,15 @@ class ScreenPerceptionEngine(
                             jpegBytes = baos.toByteArray()
                         }
                     }
+                } catch (_: Throwable) {
+                    // Never crash on malformed hardware buffer / OOM during screenshot processing
                 } finally {
-                    bmp.recycle()
+                    runCatching { bmp.recycle() }
                 }
             }
         }
 
-        return ScreenObservation(
+        ScreenObservation(
             frameId = frameId,
             displayGeneration = displayGen,
             steeringRevision = steeringRev,
@@ -132,8 +141,9 @@ class ScreenPerceptionEngine(
         val expectedBounds = cachedNodeBounds[targetNodeId] ?: return null
         val expectedViewId = cachedViewIds[targetNodeId]
         val expectedLabel = cachedLabels[targetNodeId]
-
-        return searchMatchingNode(root, expectedBounds, expectedViewId, expectedLabel)
+        return runCatching {
+            searchMatchingNode(root, expectedBounds, expectedViewId, expectedLabel)
+        }.getOrNull()
     }
 
     private fun traverseNode(
@@ -186,10 +196,10 @@ class ScreenPerceptionEngine(
             cachedLabels[id] = snapshot.displayLabel()
         }
 
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
+        val count = node.childCount
+        for (i in 0 until count) {
+            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
             traverseNode(child, out, idCounter, onFocusedText)
-            child.recycle()
         }
     }
 
@@ -201,24 +211,24 @@ class ScreenPerceptionEngine(
     ): AccessibilityNodeInfo? {
         val r = Rect()
         node.getBoundsInScreen(r)
-        val boundsMatch = kotlin.math.abs(r.left - expectedBounds.left) <= 12 &&
-            kotlin.math.abs(r.top - expectedBounds.top) <= 12 &&
-            kotlin.math.abs(r.right - expectedBounds.right) <= 12 &&
-            kotlin.math.abs(r.bottom - expectedBounds.bottom) <= 12
+        val boundsMatch = kotlin.math.abs(r.left - expectedBounds.left) <= 16 &&
+            kotlin.math.abs(r.top - expectedBounds.top) <= 16 &&
+            kotlin.math.abs(r.right - expectedBounds.right) <= 16 &&
+            kotlin.math.abs(r.bottom - expectedBounds.bottom) <= 16
 
         if (boundsMatch) {
             val idMatch = expectedViewId == null || node.viewIdResourceName == expectedViewId
             val label = node.text?.toString() ?: node.contentDescription?.toString()
             val labelMatch = expectedLabel == null || label == null || label.contains(expectedLabel.take(16), ignoreCase = true)
             if (idMatch && labelMatch) {
-                return AccessibilityNodeInfo.obtain(node)
+                return node
             }
         }
 
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
+        val count = node.childCount
+        for (i in 0 until count) {
+            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
             val hit = searchMatchingNode(child, expectedBounds, expectedViewId, expectedLabel)
-            child.recycle()
             if (hit != null) return hit
         }
         return null
@@ -231,13 +241,15 @@ class ScreenPerceptionEngine(
                 screenshotExecutor,
                 object : AccessibilityService.TakeScreenshotCallback {
                     override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
-                        val hwBuffer = result.hardwareBuffer
-                        val bitmap = try {
-                            Bitmap.wrapHardwareBuffer(hwBuffer, result.colorSpace)
-                                ?.copy(Bitmap.Config.ARGB_8888, false)
-                        } finally {
-                            hwBuffer.close()
-                        }
+                        val bitmap = runCatching {
+                            val hwBuffer = result.hardwareBuffer
+                            try {
+                                Bitmap.wrapHardwareBuffer(hwBuffer, result.colorSpace)
+                                    ?.copy(Bitmap.Config.ARGB_8888, false)
+                            } finally {
+                                hwBuffer.close()
+                            }
+                        }.getOrNull()
                         if (cont.isActive) cont.resume(bitmap)
                     }
 
@@ -271,5 +283,9 @@ class ScreenPerceptionEngine(
             y += stepY
         }
         return total > 0 && nonBlack == 0
+    }
+
+    companion object {
+        private const val MIN_SCREENSHOT_INTERVAL_MS = 1200L
     }
 }

@@ -287,57 +287,7 @@ class HybridLocalModelEngine(private val context: Context) : LocalModelEngine {
     }
 
     private fun planHeuristicFallback(goal: String, history: String, tree: String): String {
-        val lowerGoal = goal.trim().lowercase()
-
-        Regex("""(?:open|launch|start)\s+([a-z0-9 ._-]+)""").find(lowerGoal)?.let { m ->
-            val app = m.groupValues[1].trim()
-            if (!history.contains("Open $app", ignoreCase = true)) {
-                return """OPEN_APP("$app")"""
-            }
-        }
-
-        if (lowerGoal == "go back" || lowerGoal == "back") return "BACK()"
-        if (lowerGoal == "go home" || lowerGoal == "home") return "HOME()"
-        if (lowerGoal.contains("scroll down") || lowerGoal.contains("swipe up")) return "SWIPE(UP)"
-        if (lowerGoal.contains("scroll up") || lowerGoal.contains("swipe down")) return "SWIPE(DOWN)"
-
-        val lines = tree.lineSequence().drop(1).toList()
-
-        Regex("""(?:type|enter|write|search for)\s+["']?([^"']+)["']?""").find(lowerGoal)?.let { m ->
-            val text = m.groupValues[1].trim()
-            val editableNode = lines.firstOrNull { it.contains("E") && it.startsWith("[#") }
-            if (editableNode != null && !history.contains("Type \"$text\"", ignoreCase = true)) {
-                val id = Regex("""\[#(\d+)""").find(editableNode)?.groupValues?.get(1)
-                if (id != null) {
-                    val escaped = text.replace("\"", "\\\"")
-                    return """TYPE($id, "$escaped")"""
-                }
-            }
-        }
-
-        val keywords = lowerGoal
-            .replace(Regex("""\b(tap|click|press|select|open|turn on|turn off|enable|disable|the|on|in|to|please)\b"""), " ")
-            .split(Regex("""\s+"""))
-            .filter { it.length >= 2 }
-
-        var bestId: String? = null
-        var bestScore = 0
-        for (line in lines) {
-            val id = Regex("""\[#(\d+)""").find(line)?.groupValues?.get(1) ?: continue
-            val labelPart = line.substringAfter("] ", "").lowercase()
-            if (labelPart.isBlank()) continue
-            val score = keywords.count { kw -> labelPart.contains(kw) }
-            if (score > bestScore && !history.contains("Tap \"$labelPart\"", ignoreCase = true)) {
-                bestScore = score
-                bestId = id
-            }
-        }
-
-        if (bestId != null && bestScore > 0) return "TAP($bestId)"
-        if (history != "NONE") {
-            return """FINISH("Completed available steps for: ${goal.replace("\"", "'")}")"""
-        }
-        return "REQUEST_INSPECTION()"
+        return LocalTreeHeuristicPlanner.plan(goal, history, tree)
     }
 
     companion object {

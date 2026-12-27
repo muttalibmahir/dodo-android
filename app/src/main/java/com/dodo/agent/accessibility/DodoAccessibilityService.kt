@@ -2,13 +2,18 @@ package com.dodo.agent.accessibility
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Path
 import android.os.Bundle
+import android.provider.MediaStore
+import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
+import com.dodo.agent.DodoApplication
 import com.dodo.agent.core.DodoAgentOrchestrator
 import com.dodo.agent.core.DodoStateBus
 import com.dodo.agent.core.InputGuard
@@ -26,6 +31,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.concurrent.atomic.AtomicReference
@@ -40,12 +47,6 @@ data class ActionExecResult(
 
 /**
  * Core Android AccessibilityService for Dodo.
- *
- * Responsibilities:
- *  - Hybrid screen perception (`ScreenPerceptionEngine`)
- *  - Node-first action dispatch + gesture fallback (`dispatchGesture`)
- *  - Live visual highlight overlay + floating bottom prompt bar (`DodoOverlayController`)
- *  - Coordinated orchestration with isolated `:inference` service and natural voice controller
  */
 class DodoAccessibilityService : AccessibilityService() {
 
@@ -65,7 +66,7 @@ class DodoAccessibilityService : AccessibilityService() {
         activeInstance.set(this)
         DodoStateBus.setAccessibilityEnabled(true)
 
-        val appPrefs = (application as? com.dodo.agent.DodoApplication)?.preferences
+        val appPrefs = (application as? DodoApplication)?.preferences
         perception = ScreenPerceptionEngine(this, inputGuard)
         checkpointStore = TaskCheckpointStore(this)
         governor = ThermalMemoryGovernor(this)
@@ -88,20 +89,29 @@ class DodoAccessibilityService : AccessibilityService() {
         overlayController.attach(serviceScope)
         orchestrator.startListeningForCommands(serviceScope)
 
+        // Reload model ONLY when selectedModelId actually changes (on IO dispatcher — never block main thread!)
         if (appPrefs != null) {
-            serviceScope.launch {
-                appPrefs.settings.collect {
-                    inferenceClient.reloadSelectedModel()
-                }
+            serviceScope.launch(Dispatchers.IO) {
+                appPrefs.settings
+                    .map { it.selectedModelId }
+                    .distinctUntilChanged()
+                    .collect {
+                        inferenceClient.reloadSelectedModel()
+                    }
             }
         }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        val pkg = event.packageName?.toString().orEmpty()
+
+        // Ignore Dodo's own UI/overlay events and SystemUI status updates so Dodo never invalidates itself!
+        if (pkg == packageName || pkg == "com.android.systemui") return
+
         when (event.eventType) {
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
-            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+            // Only bump displayGeneration on actual foreground window transitions, not noisy content ticks
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 if (!inputGuard.isAgentActing()) {
                     inputGuard.bumpDisplayGeneration()
                 }
@@ -114,7 +124,9 @@ class DodoAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {
         inputGuard.triggerHardStop()
-        voiceController.stopSpeakingImmediately()
+        if (::voiceController.isInitialized) {
+            voiceController.stopSpeakingImmediately()
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -140,16 +152,21 @@ class DodoAccessibilityService : AccessibilityService() {
         serviceScope.cancel()
     }
 
-    suspend fun captureScreen(includeScreenshot: Boolean, maxTiles: Int): ScreenObservation =
-        perception.captureObservation(includeScreenshot, maxTiles)
-
-    fun cancelActiveGestures() {
-        // Android cancels active gestures automatically when a new zero-duration gesture or stop occurs;
-        // InputGuard also prevents further dispatch immediately.
-    }
+    fun cancelActiveGestures() = Unit
 
     suspend fun executeProposal(proposal: ActionProposal, obs: ScreenObservation): ActionExecResult {
-        if (!inputGuard.beginAgentAction(obs.displayGeneration, obs.steeringRevision)) {
+        val requiresStrictDisplayGen = proposal.kind in setOf(
+            ActionKind.TAP,
+            ActionKind.LONG_PRESS,
+            ActionKind.TYPE,
+        )
+        val expectedGen = if (requiresStrictDisplayGen) {
+            obs.displayGeneration
+        } else {
+            inputGuard.currentDisplayGeneration()
+        }
+
+        if (!inputGuard.beginAgentAction(expectedGen, obs.steeringRevision)) {
             return ActionExecResult(succeeded = false, interruptedByUser = true, detail = "Stale or interrupted")
         }
 
@@ -158,7 +175,7 @@ class DodoAccessibilityService : AccessibilityService() {
                 ActionKind.BACK -> ActionExecResult(performGlobalAction(GLOBAL_ACTION_BACK), detail = "Back")
                 ActionKind.HOME -> ActionExecResult(performGlobalAction(GLOBAL_ACTION_HOME), detail = "Home")
                 ActionKind.RECENTS -> ActionExecResult(performGlobalAction(GLOBAL_ACTION_RECENTS), detail = "Recents")
-                ActionKind.OPEN_APP -> launchAppByNameOrPackage(proposal.packageName.orEmpty())
+                ActionKind.OPEN_APP -> launchAppByNameOrPackage(this, proposal.packageName.orEmpty())
                 ActionKind.TAP -> executeTap(proposal)
                 ActionKind.LONG_PRESS -> executeLongPress(proposal)
                 ActionKind.TYPE -> executeType(proposal)
@@ -166,58 +183,28 @@ class DodoAccessibilityService : AccessibilityService() {
                 ActionKind.WAIT -> ActionExecResult(true, detail = "Waited")
                 ActionKind.REQUEST_INSPECTION, ActionKind.FINISH -> ActionExecResult(true)
             }
+        } catch (t: Throwable) {
+            ActionExecResult(succeeded = false, detail = "Action error: ${t.localizedMessage ?: "unknown"}")
         } finally {
             inputGuard.endAgentAction()
         }
     }
 
-    fun launchAppByNameOrPackage(query: String): ActionExecResult {
-        val pm = packageManager
-        // Direct package match first
-        pm.getLaunchIntentForPackage(query)?.let { intent ->
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(intent)
-            return ActionExecResult(true, detail = "Launched $query")
-        }
-
-        // Friendly app-label match across installed launcher apps
-        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val apps = pm.queryIntentActivities(mainIntent, PackageManager.MATCH_ALL)
-        val target = query.trim().lowercase()
-        val match = apps.firstOrNull { info ->
-            val label = info.loadLabel(pm).toString().lowercase()
-            label == target || label.contains(target) || info.activityInfo.packageName.lowercase().contains(target)
-        } ?: return ActionExecResult(false, detail = "App '$query' not found")
-
-        val pkg = match.activityInfo.packageName
-        val launchIntent = pm.getLaunchIntentForPackage(pkg)
-            ?: return ActionExecResult(false, detail = "No launch intent for $pkg")
-        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        startActivity(launchIntent)
-        return ActionExecResult(true, detail = "Opened ${match.loadLabel(pm)}")
-    }
-
     private suspend fun executeTap(proposal: ActionProposal): ActionExecResult {
-        val root = rootInActiveWindow
-        try {
-            if (proposal.targetNodeId != null) {
-                val node = perception.findNodeForExecution(root, proposal.targetNodeId)
-                if (node != null) {
-                    try {
-                        var clickable: AccessibilityNodeInfo? = node
-                        while (clickable != null && !clickable.isClickable) {
-                            clickable = clickable.parent
-                        }
-                        if (clickable != null && clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                            return ActionExecResult(true, detail = "Clicked node #${proposal.targetNodeId}")
-                        }
-                    } finally {
-                        node.recycle()
-                    }
+        val root = runCatching { rootInActiveWindow }.getOrNull()
+        if (proposal.targetNodeId != null && root != null) {
+            val node = perception.findNodeForExecution(root, proposal.targetNodeId)
+            if (node != null) {
+                var clickable: AccessibilityNodeInfo? = node
+                var depth = 0
+                while (clickable != null && !clickable.isClickable && depth < 6) {
+                    clickable = runCatching { clickable.parent }.getOrNull()
+                    depth++
+                }
+                if (clickable != null && runCatching { clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)) {
+                    return ActionExecResult(true, detail = "Clicked node #${proposal.targetNodeId}")
                 }
             }
-        } finally {
-            root?.recycle()
         }
 
         val x = proposal.targetPointX ?: proposal.targetBounds?.centerX
@@ -239,29 +226,23 @@ class DodoAccessibilityService : AccessibilityService() {
 
     private suspend fun executeType(proposal: ActionProposal): ActionExecResult {
         val text = proposal.textToType ?: return ActionExecResult(false, detail = "Empty text")
-        val root = rootInActiveWindow ?: return ActionExecResult(false, detail = "No active window")
-        try {
-            val target = proposal.targetNodeId?.let { perception.findNodeForExecution(root, it) }
-                ?: root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                ?: return ActionExecResult(false, detail = "No editable field found")
+        val root = runCatching { rootInActiveWindow }.getOrNull()
+            ?: return ActionExecResult(false, detail = "No active window")
 
-            try {
-                target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                val args = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-                }
-                val ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-                return ActionExecResult(
-                    succeeded = ok,
-                    partialTypedChars = if (ok) text.length else 0,
-                    detail = if (ok) "Typed ${text.length} chars" else "ACTION_SET_TEXT rejected",
-                )
-            } finally {
-                target.recycle()
-            }
-        } finally {
-            root.recycle()
+        val target = proposal.targetNodeId?.let { perception.findNodeForExecution(root, it) }
+            ?: runCatching { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
+            ?: return ActionExecResult(false, detail = "No editable field found")
+
+        runCatching { target.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
+        val ok = runCatching { target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }.getOrDefault(false)
+        return ActionExecResult(
+            succeeded = ok,
+            partialTypedChars = if (ok) text.length else 0,
+            detail = if (ok) "Typed ${text.length} chars" else "ACTION_SET_TEXT rejected",
+        )
     }
 
     private suspend fun executeSwipe(direction: SwipeDirection): ActionExecResult {
@@ -279,8 +260,8 @@ class DodoAccessibilityService : AccessibilityService() {
         }
 
         val path = Path().apply {
-            moveTo(startX, startY)
-            lineTo(endX, endY)
+            moveTo(startX.coerceAtLeast(1f), startY.coerceAtLeast(1f))
+            lineTo(endX.coerceAtLeast(1f), endY.coerceAtLeast(1f))
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, 260L)
         val ok = dispatchGestureSuspend(GestureDescription.Builder().addStroke(stroke).build())
@@ -295,19 +276,21 @@ class DodoAccessibilityService : AccessibilityService() {
 
     private suspend fun dispatchGestureSuspend(gesture: GestureDescription): Boolean =
         suspendCancellableCoroutine { cont ->
-            val accepted = dispatchGesture(
-                gesture,
-                object : GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(true)
-                    }
+            val accepted = runCatching {
+                dispatchGesture(
+                    gesture,
+                    object : GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(true)
+                        }
 
-                    override fun onCancelled(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(false)
-                    }
-                },
-                null,
-            )
+                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(false)
+                        }
+                    },
+                    null,
+                )
+            }.getOrDefault(false)
             if (!accepted && cont.isActive) cont.resume(false)
         }
 
@@ -322,8 +305,72 @@ class DodoAccessibilityService : AccessibilityService() {
 
         fun getInstance(): DodoAccessibilityService? = activeInstance.get()
 
-        fun submitPromptFromUi(text: String) {
-            DodoStateBus.emitCommand(UserCommandEvent.SubmitPrompt(text = text, fromVoice = false))
+        fun isServiceEnabledInSystem(context: Context): Boolean {
+            if (activeInstance.get() != null) return true
+            val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager ?: return false
+            val enabled = runCatching {
+                am.getEnabledAccessibilityServiceList(android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+            }.getOrDefault(emptyList())
+            return enabled.any { it.resolveInfo?.serviceInfo?.packageName == context.packageName }
+        }
+
+        /**
+         * Safe app/system launcher usable both from AccessibilityService and as fallback from Activity.
+         */
+        fun launchAppByNameOrPackage(context: Context, rawQuery: String): ActionExecResult {
+            val query = rawQuery.trim()
+            val lower = query.lowercase()
+
+            // Built-in reliable Android system intents (work on every OEM regardless of app label)
+            val systemIntent: Intent? = when (lower) {
+                "settings", "setting", "phone settings" -> Intent(Settings.ACTION_SETTINGS)
+                "wifi", "wi-fi", "wifi settings", "wi-fi settings" -> Intent(Settings.ACTION_WIFI_SETTINGS)
+                "bluetooth", "bluetooth settings" -> Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+                "display", "display settings" -> Intent(Settings.ACTION_DISPLAY_SETTINGS)
+                "sound", "sound settings" -> Intent(Settings.ACTION_SOUND_SETTINGS)
+                "accessibility", "accessibility settings" -> Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                "camera" -> Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+                else -> null
+            }
+
+            if (systemIntent != null) {
+                systemIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val launched = runCatching { context.startActivity(systemIntent); true }.getOrDefault(false)
+                if (launched) return ActionExecResult(true, detail = "Opened $query")
+            }
+
+            val pm = context.packageManager
+
+            // Direct package name match
+            pm.getLaunchIntentForPackage(query)?.let { intent ->
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val ok = runCatching { context.startActivity(intent); true }.getOrDefault(false)
+                if (ok) return ActionExecResult(true, detail = "Launched $query")
+            }
+
+            // Friendly launcher app label match
+            val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val apps = runCatching { pm.queryIntentActivities(mainIntent, PackageManager.MATCH_ALL) }
+                .getOrDefault(emptyList())
+
+            val match = apps.firstOrNull { it.loadLabel(pm).toString().equals(lower, ignoreCase = true) }
+                ?: apps.firstOrNull { it.loadLabel(pm).toString().lowercase().startsWith(lower) }
+                ?: apps.firstOrNull {
+                    it.loadLabel(pm).toString().lowercase().contains(lower) ||
+                        it.activityInfo.packageName.lowercase().contains(lower)
+                }
+                ?: return ActionExecResult(false, detail = "App '$query' not found on device")
+
+            val pkg = match.activityInfo.packageName
+            val launchIntent = pm.getLaunchIntentForPackage(pkg)
+                ?: return ActionExecResult(false, detail = "Cannot launch $pkg")
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val ok = runCatching { context.startActivity(launchIntent); true }.getOrDefault(false)
+            return if (ok) {
+                ActionExecResult(true, detail = "Opened ${match.loadLabel(pm)}")
+            } else {
+                ActionExecResult(false, detail = "Android blocked launching ${match.loadLabel(pm)}")
+            }
         }
     }
 }

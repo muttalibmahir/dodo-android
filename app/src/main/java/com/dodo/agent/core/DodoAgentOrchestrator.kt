@@ -107,6 +107,9 @@ class DodoAgentOrchestrator(
     }
 
     private fun handleUserPrompt(rawText: String, fromVoice: Boolean) {
+        if (fromVoice && rawText.isNotBlank()) {
+            DodoStateBus.pushLiveEvent(AgentPhase.USER_PROMPT, rawText.trim())
+        }
         val currentState = DodoStateBus.state.value
         val intent = InterruptionIntentClassifier.classify(
             rawUtterance = rawText,
@@ -292,7 +295,7 @@ class DodoAgentOrchestrator(
                         "Paused to let phone cool down — tap Resume when ready.",
                         stepIndex = step,
                     )
-                    voiceController.speak("Your phone is getting warm, so I paused safely. Let me know when to continue.")
+                    speakIfEnabled("Your phone is getting warm, so I paused safely. Let me know when to continue.")
                     return
                 }
 
@@ -317,7 +320,7 @@ class DodoAgentOrchestrator(
                         "Protected screen (${obs.blockReason}) — please complete this step manually.",
                         stepIndex = step,
                     )
-                    voiceController.speak("This screen is protected for your privacy. Please handle this step yourself.")
+                    speakIfEnabled("This screen is protected for your privacy. Please handle this step yourself.")
                     return
                 }
 
@@ -347,7 +350,7 @@ class DodoAgentOrchestrator(
                     checkpointStore.enqueueSave(done)
                     DodoStateBus.updateState { it.copy(activeTaskId = null) }
                     DodoStateBus.pushLiveEvent(AgentPhase.COMPLETED, "Done: ${proposal.humanReadableSummary}", stepIndex = step)
-                    voiceController.speak(proposal.spokenUpdate ?: "All done.")
+                    speakIfEnabled(proposal.spokenUpdate ?: "All done.")
                     return
                 }
 
@@ -356,12 +359,13 @@ class DodoAgentOrchestrator(
                         needsVisualInspection = true
                         continue
                     } else {
+                        DodoStateBus.updateState { it.copy(activeTaskId = null) }
                         DodoStateBus.pushLiveEvent(
                             AgentPhase.COMPLETED,
                             "Finished available steps for: ${checkpoint.currentGoal}",
                             stepIndex = step,
                         )
-                        voiceController.speak("I've done what I could on this screen. Let me know what you'd like next.")
+                        speakIfEnabled("I've done what I could on this screen. Let me know what you'd like next.")
                         return
                     }
                 }
@@ -369,13 +373,23 @@ class DodoAgentOrchestrator(
                 // 3. SAFETY & FRESHNESS GATE
                 val verdict = SafetyPolicyGate.evaluate(proposal, obs)
                 if (!verdict.allowed) {
+                    DodoStateBus.updateState { it.copy(activeTaskId = null) }
                     DodoStateBus.pushLiveEvent(AgentPhase.STOPPED, "Blocked: ${verdict.reason}", stepIndex = step)
-                    voiceController.speak("I stopped because ${verdict.reason}.")
+                    speakIfEnabled("I stopped because ${verdict.reason}.")
                     return
                 }
 
-                if (!inputGuard.isProposalCurrent(obs.displayGeneration, obs.steeringRevision)) {
-                    continue // Screen shifted or user steered; re-observe cleanly
+                val strictElementCheck = proposal.kind in setOf(ActionKind.TAP, ActionKind.LONG_PRESS, ActionKind.TYPE)
+                val isFresh = if (strictElementCheck) {
+                    inputGuard.isProposalCurrent(obs.displayGeneration, obs.steeringRevision)
+                } else {
+                    !inputGuard.isHardStopped() &&
+                        !inputGuard.isPausedByUser() &&
+                        !inputGuard.isVoiceBargeInActive() &&
+                        inputGuard.currentSteeringRevision() == obs.steeringRevision
+                }
+                if (!isFresh) {
+                    continue
                 }
 
                 // State-bound confirmation for sensitive actions (payments, messages, deletions, permissions)
@@ -383,6 +397,7 @@ class DodoAgentOrchestrator(
                 if (verdict.requiresUserConfirmation && enforceConfirm) {
                     val approved = awaitUserConfirmation(proposal, obs, verdict.reason, step)
                     if (!approved) {
+                        DodoStateBus.updateState { it.copy(activeTaskId = null) }
                         DodoStateBus.pushLiveEvent(
                             AgentPhase.STOPPED,
                             "Cancelled sensitive action: ${proposal.humanReadableSummary}",
@@ -391,8 +406,7 @@ class DodoAgentOrchestrator(
                         speakIfEnabled("Okay, I won't do that.")
                         return
                     }
-                    // Re-check staleness AFTER user approves so UI drift never mis-clicks!
-                    if (!inputGuard.isProposalCurrent(obs.displayGeneration, obs.steeringRevision)) {
+                    if (strictElementCheck && !inputGuard.isProposalCurrent(obs.displayGeneration, obs.steeringRevision)) {
                         DodoStateBus.pushLiveEvent(
                             AgentPhase.OBSERVING,
                             "Screen changed during confirmation — re-checking…",
@@ -415,7 +429,7 @@ class DodoAgentOrchestrator(
 
                 val exec = service.executeProposal(proposal, obs)
                 if (exec.interruptedByUser) {
-                    continue // User touched screen or spoke; re-observe smoothly and continue
+                    continue
                 }
                 if (exec.succeeded) {
                     checkpointStore.enqueueMarkPendingApplied(proposal.proposalId)
@@ -424,12 +438,17 @@ class DodoAgentOrchestrator(
                 // 5. VERIFY
                 DodoStateBus.pushLiveEvent(
                     AgentPhase.VERIFYING,
-                    "Step ${step + 1}: Verifying result…",
+                    "Step ${step + 1}: ${if (exec.succeeded) exec.detail.ifBlank { "Verifying…" } else exec.detail}",
                     stepIndex = step,
                     highlightBounds = null,
                     highlightLabel = null,
                 )
-                delay(if (thermalProfile == ThermalProfile.DUTY_CYCLED) 850L else 480L)
+                val settleMs = when {
+                    proposal.kind == ActionKind.OPEN_APP -> 950L
+                    thermalProfile == ThermalProfile.DUTY_CYCLED -> 850L
+                    else -> 480L
+                }
+                delay(settleMs)
 
                 val postObs = perception.captureObservation(includeScreenshot = false)
                 val verified = verifyTransition(proposal, before = obs, after = postObs, execSucceeded = exec.succeeded)
@@ -451,10 +470,15 @@ class DodoAgentOrchestrator(
                     activeCheckpoint = updated
                     checkpointStore.enqueueSave(updated)
 
-                    // Single-step fast actions (e.g., "open Spotify", "go back") complete immediately
-                    if (proposal.kind in setOf(ActionKind.BACK, ActionKind.HOME, ActionKind.RECENTS) ||
-                        (step == 0 && Regex("""^(?:open|launch)\s+""").containsMatchIn(checkpoint.currentGoal.lowercase()))
-                    ) {
+                    val isMultiStepGoal = checkpoint.currentGoal.lowercase().let {
+                        it.contains(" and ") || it.contains(" then ") || it.contains(";")
+                    }
+                    val isSingleStepAction = !isMultiStepGoal && (
+                        proposal.kind in setOf(ActionKind.BACK, ActionKind.HOME, ActionKind.RECENTS, ActionKind.SWIPE) ||
+                            (step == 0 && proposal.kind == ActionKind.OPEN_APP)
+                        )
+                    if (isSingleStepAction) {
+                        activeCheckpoint = null
                         DodoStateBus.updateState { it.copy(activeTaskId = null) }
                         DodoStateBus.pushLiveEvent(AgentPhase.COMPLETED, "Done: ${proposal.humanReadableSummary}", stepIndex = step + 1)
                         return
@@ -462,20 +486,33 @@ class DodoAgentOrchestrator(
                 } else {
                     retriesOnCurrentStep++
                     if (retriesOnCurrentStep > MAX_RETRIES_PER_STEP) {
+                        activeCheckpoint = null
+                        DodoStateBus.updateState { it.copy(activeTaskId = null) }
                         DodoStateBus.pushLiveEvent(
                             AgentPhase.ERROR,
-                            "Couldn't verify '${proposal.humanReadableSummary}'. Type guidance below or say what to do next.",
+                            "Couldn't complete '${proposal.humanReadableSummary}': ${exec.detail.ifBlank { "screen unchanged" }}",
                             stepIndex = step,
                         )
-                        voiceController.speak("That didn't seem to go through. Could you guide me or take over?")
+                        speakIfEnabled("That didn't seem to go through. Could you guide me or take over?")
                         return
                     }
                     needsVisualInspection = true
                 }
             }
 
+            activeCheckpoint = null
+            DodoStateBus.updateState { it.copy(activeTaskId = null) }
             DodoStateBus.pushLiveEvent(AgentPhase.COMPLETED, "Reached step limit for safety.")
-            voiceController.speak("I reached my step limit. Let me know if you want me to keep going.")
+            speakIfEnabled("I reached my step limit. Let me know if you want me to keep going.")
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            activeCheckpoint = null
+            DodoStateBus.updateState { it.copy(activeTaskId = null) }
+            DodoStateBus.pushLiveEvent(
+                AgentPhase.ERROR,
+                "Action paused safely: ${t.localizedMessage ?: t.javaClass.simpleName}",
+            )
         } finally {
             inferenceClient.clearNonPinnedKvCache()
             inferenceClient.unloadVisionEncoder()

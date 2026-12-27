@@ -147,6 +147,7 @@ data class ModelTierConfig(
 
 enum class AgentPhase {
     IDLE,
+    USER_PROMPT,
     LISTENING,
     OBSERVING,
     PLANNING,
