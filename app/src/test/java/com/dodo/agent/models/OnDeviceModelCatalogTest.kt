@@ -7,9 +7,9 @@ import org.junit.Test
 class OnDeviceModelCatalogTest {
 
     @Test
-    fun recommendsBestModelByDeviceRam() {
-        assertEquals("qwen3.5-0.8b-q4", OnDeviceModelCatalog.recommendedModelIdForRam(4))
-        assertEquals("qwen3.5-2b-q4", OnDeviceModelCatalog.recommendedModelIdForRam(6))
+    fun recommendsBestLiteRtLmModelByDeviceRam() {
+        assertEquals("qwen3-0.6b-q4", OnDeviceModelCatalog.recommendedModelIdForRam(4))
+        assertEquals("qwen2.5-1.5b-q8", OnDeviceModelCatalog.recommendedModelIdForRam(6))
         assertEquals("gemma4-e2b-q4", OnDeviceModelCatalog.recommendedModelIdForRam(8))
         assertEquals("gemma4-e4b-q4", OnDeviceModelCatalog.recommendedModelIdForRam(12))
     }
@@ -25,11 +25,12 @@ class OnDeviceModelCatalogTest {
     }
 
     @Test
-    fun everyDownloadableModelIncludesVerifiedHuggingFaceLink() {
+    fun everyDownloadableModelIsNativeLiteRtLmWithVerifiedLink() {
         val downloadable = OnDeviceModelCatalog.allModels.filter { it.id != "builtin-starter" }
         assertTrue(downloadable.isNotEmpty())
         downloadable.forEach { model ->
-            assertTrue(model.browserUrl?.startsWith("https://huggingface.co/") == true)
+            assertEquals(".litertlm", model.preferredFileExtension)
+            assertTrue(model.browserUrl?.startsWith("https://huggingface.co/litert-community/") == true)
             assertTrue(model.plainDescription.isNotBlank())
             assertTrue(model.whatItDoes.isNotBlank())
         }

@@ -30,6 +30,14 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.Dodo">
 
+        <!-- Required by LiteRT-LM GPU backend (OpenCL) on Android devices -->
+        <uses-native-library
+            android:name="libvndksupport.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libOpenCL.so"
+            android:required="false" />
+
         <activity
             android:name=".ui.MainActivity"
             android:exported="true"

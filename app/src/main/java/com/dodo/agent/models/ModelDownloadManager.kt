@@ -240,9 +240,20 @@ class ModelDownloadManager(private val context: Context) {
                     }
                 }
             }
-            candidates.firstOrNull { it.contains(keyword, ignoreCase = true) && !it.contains("mmproj", ignoreCase = true) }
-                ?: candidates.firstOrNull { it.contains("q4", ignoreCase = true) && !it.contains("mmproj", ignoreCase = true) }
-                ?: candidates.firstOrNull { !it.contains("mmproj", ignoreCase = true) }
+            val universal = candidates.filterNot { path ->
+                val lower = path.lowercase()
+                lower.contains("mediatek") ||
+                    lower.contains("qualcomm") ||
+                    lower.contains("sm8") ||
+                    lower.contains("tensor") ||
+                    lower.contains("npu") ||
+                    lower.contains("mmproj")
+            }
+            val pool = universal.ifEmpty { candidates }
+            pool.firstOrNull { it.equals(keyword, ignoreCase = true) }
+                ?: pool.firstOrNull { it.contains(keyword, ignoreCase = true) }
+                ?: pool.firstOrNull { it.endsWith(".litertlm", ignoreCase = true) }
+                ?: pool.firstOrNull()
         } finally {
             conn.disconnect()
         }
