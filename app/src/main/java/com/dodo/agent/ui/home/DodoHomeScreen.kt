@@ -20,17 +20,22 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -51,6 +56,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -65,6 +71,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -77,7 +84,7 @@ import com.dodo.agent.core.DodoStateBus
 import com.dodo.agent.core.UserCommandEvent
 import com.dodo.agent.model.AgentPhase
 import com.dodo.agent.model.LiveAgentState
-import com.dodo.agent.model.LiveStepEvent
+import com.dodo.agent.model.TaskTurn
 import com.dodo.agent.models.OnDeviceModelCatalog
 import com.dodo.agent.storage.DodoPreferences
 import com.dodo.agent.ui.components.AnimatedDodoOrb
@@ -95,6 +102,7 @@ fun DodoHomeScreen(
     val state by DodoStateBus.state.collectAsState()
     val settings by preferences.settings.collectAsState()
     var promptText by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
 
     // Keep Accessibility status strictly in sync with Android OS whenever returning to Dodo
     DisposableEffect(lifecycleOwner) {
@@ -106,6 +114,16 @@ fun DodoHomeScreen(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Auto-scroll smoothly to the latest command turn or newly recorded action
+    val turnCount = state.conversationTurns.size
+    val lastTurnActions = state.conversationTurns.lastOrNull()?.actions?.size ?: 0
+    val lastTurnFinished = state.conversationTurns.lastOrNull()?.isFinished ?: false
+    LaunchedEffect(turnCount, lastTurnActions, lastTurnFinished) {
+        if (turnCount > 0) {
+            listState.animateScrollToItem(turnCount - 1)
+        }
     }
 
     var hasMicPermission by remember {
@@ -129,6 +147,23 @@ fun DodoHomeScreen(
         OnDeviceModelCatalog.findById(settings.selectedModelId)?.displayName ?: "On-Device Brain"
     }
 
+    val liveRuntimeLabel = remember(state.isAccessibilityEnabled, state.isModelLoading, state.activeModelId, selectedModelName) {
+        when {
+            !state.isAccessibilityEnabled -> "Enable Accessibility in Settings"
+            state.isModelLoading -> "Loading $selectedModelName…"
+            state.activeModelId.isNotBlank() && state.activeModelId != "unloaded" -> state.activeModelId
+            else -> "On-Device · $selectedModelName"
+        }
+    }
+
+    val statusDotColor = when {
+        !state.isAccessibilityEnabled -> DodoColors.Amber
+        state.isModelLoading -> DodoColors.Accent
+        state.activeModelId.contains("error", ignoreCase = true) ||
+            state.activeModelId.contains("fallback", ignoreCase = true) -> DodoColors.Amber
+        else -> DodoColors.Mint
+    }
+
     fun dispatchPrompt(raw: String) {
         val clean = raw.trim()
         if (clean.isEmpty()) return
@@ -141,11 +176,15 @@ fun DodoHomeScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 16.dp),
+                    .statusBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f).padding(end = 12.dp),
+                ) {
                     Image(
                         painter = painterResource(id = R.drawable.ic_launcher_foreground),
                         contentDescription = "Dodo Logo",
@@ -159,22 +198,19 @@ fun DodoHomeScreen(
                         Text(
                             text = "Dodo",
                             color = DodoColors.TextPrimary,
-                            fontSize = 21.sp,
+                            fontSize = 20.sp,
                             fontWeight = FontWeight.Bold,
                             letterSpacing = (-0.4).sp,
                         )
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            val dotColor = if (state.isAccessibilityEnabled) DodoColors.Mint else DodoColors.Amber
-                            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(dotColor))
+                            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(statusDotColor))
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = if (state.isAccessibilityEnabled) {
-                                    "On-Device · $selectedModelName"
-                                } else {
-                                    "Enable Accessibility in Settings"
-                                },
+                                text = liveRuntimeLabel,
                                 color = DodoColors.TextSecondary,
                                 fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
@@ -184,14 +220,14 @@ fun DodoHomeScreen(
                     color = DodoColors.Surface,
                     shape = CircleShape,
                     border = BorderStroke(1.dp, DodoColors.Border),
-                    modifier = Modifier.size(42.dp),
+                    modifier = Modifier.size(40.dp),
                 ) {
                     IconButton(onClick = onOpenSettings) {
                         Icon(
                             imageVector = Icons.Rounded.Settings,
                             contentDescription = "Settings",
                             tint = DodoColors.TextPrimary,
-                            modifier = Modifier.size(21.dp),
+                            modifier = Modifier.size(20.dp),
                         )
                     }
                 }
@@ -219,9 +255,10 @@ fun DodoHomeScreen(
                         }.toTypedArray()
                         permissionLauncher.launch(perms)
                     } else if (DodoAccessibilityService.getInstance() == null) {
-                        DodoStateBus.pushLiveEvent(
-                            AgentPhase.ERROR,
+                        DodoStateBus.beginConversationTurn("Voice command")
+                        DodoStateBus.finishActiveTurn(
                             "Enable Accessibility (Dodo Hands-Free Assistant) first to use voice commands.",
+                            isError = true,
                         )
                     } else {
                         DodoStateBus.emitCommand(UserCommandEvent.ToggleVoiceMic)
@@ -252,7 +289,7 @@ fun DodoHomeScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            text = "Turn on Accessibility to let Dodo tap, scroll & show the floating button.",
+                            text = "Turn on Accessibility to let Dodo see the screen, tap & run tasks.",
                             color = Color(0xFFFDE68A),
                             fontSize = 12.sp,
                             lineHeight = 16.sp,
@@ -272,45 +309,49 @@ fun DodoHomeScreen(
                 }
             }
 
-            Spacer(Modifier.height(6.dp))
-
             val orbPrimary = when (state.phase) {
                 AgentPhase.AWAITING_CONFIRMATION -> DodoColors.Amber
                 AgentPhase.COMPLETED -> DodoColors.Mint
                 AgentPhase.STOPPED, AgentPhase.ERROR, AgentPhase.PAUSED_THERMAL -> DodoColors.Rose
                 else -> DodoColors.Accent
             }
-            val pulseFast = state.isVoiceCapturing || state.isTaskActive
+            val pulseFast = state.isVoiceCapturing || state.isTaskActive || state.isModelLoading
 
-            AnimatedDodoOrb(
-                size = if (state.recentEvents.isEmpty()) 112.dp else 76.dp,
-                primaryColor = orbPrimary,
-                pulseFast = pulseFast,
-            )
+            if (state.conversationTurns.isEmpty()) {
+                Spacer(Modifier.weight(0.35f))
 
-            Spacer(Modifier.height(12.dp))
-
-            Text(
-                text = state.liveStatusText,
-                color = DodoColors.TextPrimary,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Medium,
-                textAlign = TextAlign.Center,
-            )
-
-            AnimatedVisibility(visible = state.liveTranscript.isNotBlank(), enter = fadeIn(), exit = fadeOut()) {
-                Text(
-                    text = "\"${state.liveTranscript}\"",
-                    color = DodoColors.Accent,
-                    fontSize = 13.sp,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(top = 4.dp),
+                AnimatedDodoOrb(
+                    size = 104.dp,
+                    primaryColor = orbPrimary,
+                    pulseFast = pulseFast,
                 )
-            }
 
-            // Always show quick templates when idle so user can tap anytime
-            if (!state.isTaskActive) {
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(16.dp))
+
+                Text(
+                    text = if (state.isModelLoading) {
+                        "Warming up $selectedModelName…"
+                    } else {
+                        state.liveStatusText
+                    },
+                    color = DodoColors.TextPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center,
+                )
+
+                AnimatedVisibility(visible = state.liveTranscript.isNotBlank(), enter = fadeIn(), exit = fadeOut()) {
+                    Text(
+                        text = "\"${state.liveTranscript}\"",
+                        color = DodoColors.Accent,
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+
+                Spacer(Modifier.height(20.dp))
+
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -325,54 +366,75 @@ fun DodoHomeScreen(
                         ) {
                             Text(
                                 text = sample,
-                                color = DodoColors.TextPrimary,
+                                color = DodoColors.TextSecondary,
                                 fontSize = 12.5.sp,
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                             )
                         }
                     }
                 }
-            }
 
-            if (state.recentEvents.isNotEmpty()) {
-                Spacer(Modifier.height(14.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                Spacer(Modifier.weight(0.65f))
+            } else {
+                // Compact live indicator pill ONLY while actively running, listening, or warming up
+                AnimatedVisibility(
+                    visible = state.isTaskActive || state.isVoiceCapturing || state.liveTranscript.isNotBlank(),
+                    enter = fadeIn(),
+                    exit = fadeOut(),
                 ) {
-                    Text(
-                        text = "LIVE ACTIVITY",
-                        color = DodoColors.TextMuted,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 1.sp,
-                    )
-                    Text(
-                        text = "Tap floating Dodo button while running",
-                        color = DodoColors.TextMuted,
-                        fontSize = 11.sp,
-                    )
-                }
-                Spacer(Modifier.height(8.dp))
-                LazyColumn(
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    items(state.recentEvents.asReversed(), key = { it.id }) { event ->
-                        LiveStepFeedCard(event)
+                    Surface(
+                        color = DodoColors.Surface,
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, DodoColors.Border),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            AnimatedDodoOrb(
+                                size = 24.dp,
+                                primaryColor = orbPrimary,
+                                pulseFast = pulseFast,
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = if (state.liveTranscript.isNotBlank()) {
+                                    "\"${state.liveTranscript}\""
+                                } else {
+                                    state.liveStatusText
+                                },
+                                color = if (state.liveTranscript.isNotBlank()) DodoColors.Accent else DodoColors.TextSecondary,
+                                fontSize = 12.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
                 }
-            } else {
-                Spacer(Modifier.weight(1f))
+
+                // Minimal conversation thread: user command pill + sleek executed action list
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = PaddingValues(top = 4.dp, bottom = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                ) {
+                    items(state.conversationTurns, key = { it.id }) { turn ->
+                        MinimalTaskTurnRow(turn)
+                    }
+                }
             }
         }
     }
 }
 
 private fun submitHomePrompt(context: Context, prompt: String) {
-    // Always display what the user typed or tapped immediately in the Live Activity feed
-    DodoStateBus.pushLiveEvent(AgentPhase.USER_PROMPT, prompt)
+    val isCurrentlyActive = DodoStateBus.state.value.isTaskActive
+    if (!isCurrentlyActive) {
+        DodoStateBus.beginConversationTurn(prompt)
+    }
 
     val service = DodoAccessibilityService.getInstance()
     if (service != null) {
@@ -386,56 +448,129 @@ private fun submitHomePrompt(context: Context, prompt: String) {
     if (openMatch != null) {
         val target = openMatch.groupValues[1].trim()
         val result = DodoAccessibilityService.launchAppByNameOrPackage(context, target)
-        if (result.succeeded) {
-            DodoStateBus.pushLiveEvent(AgentPhase.COMPLETED, "Done: ${result.detail}")
-        } else {
-            DodoStateBus.pushLiveEvent(AgentPhase.ERROR, result.detail)
-        }
+        DodoStateBus.recordActiveTurnAction(result.detail, succeeded = result.succeeded)
+        DodoStateBus.finishActiveTurn(
+            summary = if (result.succeeded) "Done." else result.detail,
+            isError = !result.succeeded,
+        )
         return
     }
 
-    DodoStateBus.pushLiveEvent(
-        AgentPhase.ERROR,
-        "Accessibility Service is off — tap Enable above so Dodo can perform \"$prompt\" on screen.",
+    DodoStateBus.finishActiveTurn(
+        summary = "Turn on Accessibility above so Dodo can run \"$prompt\" on screen.",
+        isError = true,
     )
 }
 
+/**
+ * Ultra-minimal command & action trail view:
+ * - Right-aligned user command pill
+ * - Left-aligned clean action list showing only real steps taken (`✓` / `✕` / `→`)
+ *   plus a concise single-line live status or final outcome.
+ */
 @Composable
-private fun LiveStepFeedCard(event: LiveStepEvent) {
-    val isUser = event.phase == AgentPhase.USER_PROMPT
-    val badgeColor = when (event.phase) {
-        AgentPhase.USER_PROMPT -> DodoColors.Accent
-        AgentPhase.ACTING -> DodoColors.Accent
-        AgentPhase.AWAITING_CONFIRMATION -> DodoColors.Amber
-        AgentPhase.COMPLETED -> DodoColors.Mint
-        AgentPhase.STOPPED, AgentPhase.ERROR -> DodoColors.Rose
-        else -> DodoColors.TextSecondary
-    }
-    Surface(
-        color = if (isUser) DodoColors.Accent.copy(alpha = 0.14f) else DodoColors.Surface,
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, if (isUser) DodoColors.Accent.copy(alpha = 0.45f) else DodoColors.Border),
+private fun MinimalTaskTurnRow(turn: TaskTurn) {
+    Column(
         modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        // User command pill (right-aligned)
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
         ) {
-            Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(badgeColor))
-            Spacer(Modifier.width(10.dp))
-            Column {
+            Surface(
+                color = DodoColors.Accent.copy(alpha = 0.16f),
+                shape = RoundedCornerShape(
+                    topStart = 18.dp,
+                    topEnd = 18.dp,
+                    bottomStart = 18.dp,
+                    bottomEnd = 4.dp,
+                ),
+                border = BorderStroke(1.dp, DodoColors.Accent.copy(alpha = 0.35f)),
+                modifier = Modifier.widthIn(max = 290.dp),
+            ) {
                 Text(
-                    text = if (isUser) "YOU" else event.phase.name.replace('_', ' '),
-                    color = badgeColor,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.6.sp,
-                )
-                Text(
-                    text = event.message,
+                    text = turn.userCommand,
                     color = DodoColors.TextPrimary,
-                    fontSize = 13.5.sp,
+                    fontSize = 14.sp,
+                    lineHeight = 19.sp,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
                 )
+            }
+        }
+
+        // Dodo minimal action trail (left-aligned, subtle indicator rail)
+        val railColor = when {
+            turn.isError -> DodoColors.Rose.copy(alpha = 0.7f)
+            turn.isFinished -> DodoColors.Mint.copy(alpha = 0.7f)
+            else -> DodoColors.Accent.copy(alpha = 0.7f)
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 2.dp, end = 24.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            Box(
+                modifier = Modifier
+                    .padding(top = 4.dp)
+                    .width(2.5.dp)
+                    .height(
+                        ((turn.actions.size.coerceAtLeast(1) * 22) + if (turn.finalSummary != null || turn.liveDetail.isNotBlank()) 18 else 0)
+                            .coerceIn(18, 220).dp
+                    )
+                    .clip(RoundedCornerShape(99.dp))
+                    .background(railColor),
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                turn.actions.forEach { item ->
+                    val (glyph, glyphColor) = when (item.succeeded) {
+                        true -> "✓" to DodoColors.Mint
+                        false -> "✕" to DodoColors.Rose
+                        null -> "→" to DodoColors.Accent
+                    }
+                    Row(verticalAlignment = Alignment.Top) {
+                        Text(
+                            text = glyph,
+                            color = glyphColor,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.width(16.dp),
+                        )
+                        Text(
+                            text = item.text,
+                            color = if (item.succeeded == false) DodoColors.TextMuted else DodoColors.TextPrimary,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                        )
+                    }
+                }
+
+                if (!turn.isFinished && turn.liveDetail.isNotBlank()) {
+                    Text(
+                        text = turn.liveDetail,
+                        color = DodoColors.TextMuted,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                    )
+                }
+
+                turn.finalSummary?.takeIf { it.isNotBlank() }?.let { summary ->
+                    // Avoid repeating the exact same text if the last action already said it
+                    val duplicateOfLastAction = turn.actions.lastOrNull()?.text.equals(summary, ignoreCase = true)
+                    if (!duplicateOfLastAction) {
+                        Text(
+                            text = summary,
+                            color = if (turn.isError) Color(0xFFFCA5A5) else DodoColors.TextSecondary,
+                            fontSize = 12.5.sp,
+                            lineHeight = 17.sp,
+                            modifier = Modifier.padding(top = if (turn.actions.isNotEmpty()) 2.dp else 0.dp),
+                        )
+                    }
+                }
             }
         }
     }
@@ -454,7 +589,10 @@ private fun HomeBottomPromptBar(
         color = DodoColors.Surface,
         border = BorderStroke(1.dp, DodoColors.Border),
         shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
-        modifier = Modifier.fillMaxWidth().imePadding(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .imePadding(),
     ) {
         Row(
             modifier = Modifier

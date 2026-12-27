@@ -49,4 +49,36 @@ class LocalTreeHeuristicPlannerTest {
         )
         assertEquals("""TYPE(5, "weather tomorrow")""", opcode)
     }
+
+    @Test
+    fun openFacebookAndOpenFirstStoryTapsFriendStoryInsteadOfOpenApp() {
+        val fbTree = """
+            APP=com.facebook.katana NODES=4
+            [#1 C (20,240,260,540)] Create story
+            [#2 C (280,240,520,540)] Alex's story
+            [#3 C (540,240,780,540)] Sam's story
+            [#4 C (0,600,1080,1200)] News Feed Post
+        """.trimIndent()
+
+        val step1 = LocalTreeHeuristicPlanner.plan(
+            goal = "open facebook and open first story",
+            history = "NONE",
+            tree = "APP=com.dodo.agent NODES=0",
+        )
+        assertEquals("""OPEN_APP("facebook")""", step1)
+
+        val step2 = LocalTreeHeuristicPlanner.plan(
+            goal = "open facebook and open first story",
+            history = "step 1: Open facebook [OK]",
+            tree = fbTree,
+        )
+        assertEquals("TAP(2)", step2)
+
+        val step3 = LocalTreeHeuristicPlanner.plan(
+            goal = "open facebook and open first story",
+            history = "step 1: Open facebook [OK]\nstep 2: Tap \"Alex's story\" [OK]",
+            tree = fbTree,
+        )
+        assertEquals("""FINISH("Completed: open facebook and open first story")""", step3)
+    }
 }

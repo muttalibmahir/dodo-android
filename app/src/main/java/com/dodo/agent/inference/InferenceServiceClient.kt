@@ -56,6 +56,10 @@ class InferenceServiceClient(
     private fun applyConfiguredModel(stub: IDodoInferenceService) {
         val tier = governor.selectModelTier()
         val chosenModelId = preferences?.settings?.value?.selectedModelId ?: tier.modelId
+        val isDownloadable = chosenModelId != "builtin-starter"
+        if (isDownloadable) {
+            DodoStateBus.setModelStatus("Loading $chosenModelId…", loading = true)
+        }
         runCatching {
             stub.configureModel(
                 chosenModelId,
@@ -63,8 +67,15 @@ class InferenceServiceClient(
                 tier.maxContextTokens,
                 tier.preferredBackend.name,
             )
-            DodoStateBus.updateState { it.copy(activeModelId = stub.loadedModelId) }
+            DodoStateBus.setModelStatus(stub.loadedModelId, loading = false)
+        }.onFailure {
+            DodoStateBus.setModelStatus("Fallback (engine busy)", loading = false)
         }
+    }
+
+    fun isMultimodalVisionReady(): Boolean {
+        val label = DodoStateBus.state.value.activeModelId.lowercase()
+        return label.contains("vision") && label.contains("ready")
     }
 
     fun bind() {

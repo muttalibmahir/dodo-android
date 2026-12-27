@@ -69,4 +69,23 @@ class SafetyPolicyGateAndOpcodeTest {
         assertEquals(ThermalProfile.DUTY_CYCLED, ThermalMemoryGovernor.mapHeadroom(0.88f))
         assertEquals(ThermalProfile.PAUSED, ThermalMemoryGovernor.mapHeadroom(0.96f))
     }
+
+    @Test
+    fun extractOpcodeFromRawHandlesMarkdownAndProse() {
+        val raw = """
+            Sure, I see the first friend's story tile at the top-left.
+            ```
+            TAP_PCT(250, 180)
+            ```
+        """.trimIndent()
+
+        val extracted = ActionOpcodeParser.extractOpcodeFromRaw(raw)
+        assertEquals("TAP_PCT(250, 180)", extracted)
+
+        val obs = sampleObservation().copy(screenWidthPx = 1080, screenHeightPx = 2400)
+        val proposal = ActionOpcodeParser.parse(extracted!!, obs)
+        assertEquals(ActionKind.TAP, proposal.kind)
+        assertEquals(270f, proposal.targetPointX!!, 0.5f)
+        assertEquals(432f, proposal.targetPointY!!, 0.5f)
+    }
 }

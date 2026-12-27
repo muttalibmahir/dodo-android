@@ -856,6 +856,9 @@ class DodoOverlayController(private val service: AccessibilityService) {
         val text = promptInput?.text?.toString()?.trim().orEmpty()
         if (text.isNotEmpty()) {
             promptInput?.setText("")
+            if (!DodoStateBus.state.value.isTaskActive) {
+                DodoStateBus.beginConversationTurn(text)
+            }
             DodoStateBus.pushLiveEvent(AgentPhase.USER_PROMPT, text)
             DodoStateBus.emitCommand(UserCommandEvent.SubmitPrompt(text = text, fromVoice = false))
         }

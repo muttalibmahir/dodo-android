@@ -121,6 +121,7 @@ class ScreenPerceptionEngine(
             }
         }
 
+        val dm = service.resources.displayMetrics
         ScreenObservation(
             frameId = frameId,
             displayGeneration = displayGen,
@@ -133,6 +134,8 @@ class ScreenPerceptionEngine(
             blockReason = if (secureFlagDetected) "FLAG_SECURE screen detected" else null,
             frameTileMeta = tileMeta,
             compressedJpegBytes = jpegBytes,
+            screenWidthPx = dm.widthPixels.coerceAtLeast(1),
+            screenHeightPx = dm.heightPixels.coerceAtLeast(1),
         )
     }
 
@@ -152,7 +155,7 @@ class ScreenPerceptionEngine(
         idCounter: IntArray,
         onFocusedText: (String?) -> Unit,
     ) {
-        if (out.size >= 80) return
+        if (out.size >= 120) return
         if (!node.isVisibleToUser) return
 
         val rect = Rect()

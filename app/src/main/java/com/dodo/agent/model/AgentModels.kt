@@ -59,13 +59,15 @@ data class ScreenObservation(
     val blockReason: String? = null,
     val frameTileMeta: FrameTileMetadata? = null,
     val compressedJpegBytes: ByteArray? = null,
+    val screenWidthPx: Int = 1080,
+    val screenHeightPx: Int = 2400,
 ) {
     fun isSparseOrOpaque(): Boolean = nodes.count { it.isClickable || it.isEditable } < 2
 
-    fun toCompactPromptText(maxNodes: Int = 45): String {
+    fun toCompactPromptText(maxNodes: Int = 65): String {
         if (isSecureOrBlocked) return "[PROTECTED_SCREEN: ${blockReason ?: "FLAG_SECURE"}]"
         val sb = StringBuilder()
-        sb.appendLine("APP=$packageName NODES=${nodes.size}")
+        sb.appendLine("APP=$packageName SCREEN=${screenWidthPx}x${screenHeightPx} NODES=${nodes.size}")
         nodes.take(maxNodes).forEach { n ->
             val flags = buildString {
                 if (n.isClickable) append("C")
@@ -178,6 +180,22 @@ data class LiveStepEvent(
     val targetBounds: UiRect? = null,
 )
 
+data class ActionTrailItem(
+    val id: String = UUID.randomUUID().toString(),
+    val text: String,
+    val succeeded: Boolean? = null, // null = in progress, true = done, false = failed
+)
+
+data class TaskTurn(
+    val id: String = UUID.randomUUID().toString(),
+    val userCommand: String,
+    val liveDetail: String = "",
+    val actions: List<ActionTrailItem> = emptyList(),
+    val finalSummary: String? = null,
+    val isError: Boolean = false,
+    val isFinished: Boolean = false,
+)
+
 data class LiveAgentState(
     val phase: AgentPhase = AgentPhase.IDLE,
     val isAccessibilityEnabled: Boolean = false,
@@ -194,8 +212,10 @@ data class LiveAgentState(
     val thermalProfile: ThermalProfile = ThermalProfile.FULL,
     val thermalHeadroom: Float = 0f,
     val activeModelId: String = "unloaded",
+    val isModelLoading: Boolean = false,
     val pendingConfirmation: PendingConfirmation? = null,
     val recentEvents: List<LiveStepEvent> = emptyList(),
+    val conversationTurns: List<TaskTurn> = emptyList(),
 ) {
     val isTaskActive: Boolean
         get() = phase in setOf(

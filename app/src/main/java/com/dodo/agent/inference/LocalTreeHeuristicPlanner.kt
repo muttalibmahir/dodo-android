@@ -1,13 +1,20 @@
 package com.dodo.agent.inference
 
 /**
- * Deterministic offline UI-tree planner used by Dodo Instant Starter (zero download)
- * and as a resilient fallback when a native LiteRT-LM model is still downloading or warming up.
+ * Smart offline UI-tree planner used by Dodo Instant Starter and as a resilient fallback.
  *
- * Supports single-step and multi-step prompts separated by "and" / "then" (e.g.,
- * "Open Settings and tap Wi-Fi", "Open Chrome then type weather").
+ * Distinguishes app launches ("open facebook") from in-app UI targets ("open first story",
+ * "open notifications", "tap Wi-Fi") and never repeats a previously failed action.
  */
 object LocalTreeHeuristicPlanner {
+
+    private val inAppUiKeywords = setOf(
+        "story", "stories", "reel", "reels", "video", "videos", "post", "posts",
+        "photo", "image", "message", "messages", "chat", "chats", "profile",
+        "notification", "notifications", "menu", "tab", "first", "second", "third",
+        "top", "latest", "button", "link", "search", "comment", "comments", "friend",
+        "friends", "feed", "inbox", "draft", "cart", "item", "result", "article",
+    )
 
     fun plan(goal: String, history: String, tree: String): String {
         val clauses = goal
@@ -27,17 +34,23 @@ object LocalTreeHeuristicPlanner {
         }
 
         val activeClause = clauses[completedCount.coerceAtMost(clauses.lastIndex)]
-        return planSingleClause(activeClause, history, tree)
+        return planSingleClause(activeClause, clauseIndex = completedCount, history = history, tree = tree)
     }
 
-    private fun planSingleClause(clause: String, history: String, tree: String): String {
+    private fun planSingleClause(clause: String, clauseIndex: Int, history: String, tree: String): String {
         val lower = clause.trim().lowercase()
 
-        // 1. App / system open
+        // 1. App launch ONLY when clause clearly targets an app (not an in-app UI item like "first story")
         Regex("""^(?:open|launch|start)\s+([a-z0-9 ._-]+)$""").find(lower)?.let { m ->
-            val app = m.groupValues[1].trim()
-            if (!history.contains("Open $app", ignoreCase = true)) {
-                return """OPEN_APP("$app")"""
+            val target = m.groupValues[1].trim()
+            val words = target.split(Regex("""\s+"""))
+            val looksLikeInAppTarget = clauseIndex > 0 && words.any { it in inAppUiKeywords } ||
+                words.any { it in setOf("first", "second", "third", "story", "reel", "video", "post", "menu", "profile", "chat", "result") }
+            val alreadyFailedOpen = history.contains("Open $target", ignoreCase = true) &&
+                history.contains("FAILED", ignoreCase = true)
+
+            if (!looksLikeInAppTarget && !alreadyFailedOpen && !history.contains("Open $target [OK]", ignoreCase = true)) {
+                return """OPEN_APP("$target")"""
             }
         }
 
@@ -64,19 +77,46 @@ object LocalTreeHeuristicPlanner {
                     return if (editableNode.contains("E")) {
                         """TYPE($id, "$escaped")"""
                     } else {
-                        // Tap the search bar first so it becomes editable on the next step
                         "TAP($id)"
                     }
                 }
             }
         }
 
-        // 4. Match a target node label in the pruned accessibility tree
+        // 4. Ordinal UI matching (e.g., "open first story", "tap second video", "open first post")
+        val ordinalIndex = when {
+            lower.contains("third") || lower.contains("3rd") -> 2
+            lower.contains("second") || lower.contains("2nd") -> 1
+            lower.contains("first") || lower.contains("1st") || lower.contains("top") -> 0
+            else -> null
+        }
+
         val keywords = lower
-            .replace(Regex("""\b(tap|click|press|select|open|go|to|turn|the|on|in|please|button|icon)\b"""), " ")
+            .replace(
+                Regex("""\b(tap|click|press|select|open|watch|view|play|go|to|turn|the|a|an|on|in|please|button|icon|first|1st|second|2nd|third|3rd|top)\b"""),
+                " ",
+            )
             .split(Regex("""\s+"""))
             .filter { it.length >= 2 }
 
+        if (ordinalIndex != null && keywords.isNotEmpty()) {
+            val matchingCandidates = lines.mapNotNull { line ->
+                val id = Regex("""\[#(\d+)""").find(line)?.groupValues?.get(1) ?: return@mapNotNull null
+                val label = line.substringAfter("] ", "").lowercase()
+                if (label.isBlank()) return@mapNotNull null
+                // Skip "Create story" / "Add to story" when user asks for the first story to watch
+                if (keywords.contains("story") && (label.contains("create story") || label.contains("add to story"))) {
+                    return@mapNotNull null
+                }
+                if (keywords.any { kw -> label.contains(kw) }) id else null
+            }
+            if (matchingCandidates.isNotEmpty()) {
+                val chosenId = matchingCandidates[ordinalIndex.coerceAtMost(matchingCandidates.lastIndex)]
+                return "TAP($chosenId)"
+            }
+        }
+
+        // 5. Best keyword match across visible UI nodes
         var bestId: String? = null
         var bestScore = 0
         for (line in lines) {
