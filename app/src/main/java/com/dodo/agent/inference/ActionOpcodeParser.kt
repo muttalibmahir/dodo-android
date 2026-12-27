@@ -11,27 +11,40 @@ import com.dodo.agent.model.UiRect
  * Robustly extracts the first valid opcode even if the VLM adds markdown fences or brief labels.
  *
  * Supported opcodes:
- *   TAP(<nodeId>)
- *   TAP_PCT(<x_0_to_1000>, <y_0_to_1000>)  // Normalized screen coordinates for visual targets (stories, icons)
- *   TAP_XY(<x>, <y>)
- *   LONG_PRESS(<nodeId>)
- *   TYPE(<nodeId>, "<text>")
+ *   TAP(<nodeId>) | TAP_PCT(<x_0_to_1000>, <y_0_to_1000>) | TAP_XY(<x>, <y>)
+ *   LONG_PRESS(<nodeId>) | LONG_PRESS_PCT(<x_0_to_1000>, <y_0_to_1000>)
+ *   TYPE(<nodeId>, "<text>") | TYPE_SUBMIT(<nodeId>, "<text>") | ENTER()
+ *   COPY(<nodeId>) | PASTE(<nodeId>)
  *   OPEN_APP("<installedAppName>")
  *   SWIPE(UP|DOWN|LEFT|RIGHT)
- *   BACK() | HOME() | RECENTS() | WAIT()
- *   REQUEST_INSPECTION()
+ *   BACK() | HOME() | RECENTS() | NOTIFICATIONS() | QUICK_SETTINGS() | HIDE_KEYBOARD() | WAIT()
+ *   INSPECT(<x1>, <y1>, <x2>, <y2>) | REQUEST_INSPECTION()
+ *   ASK_USER("<short question>")
  *   FINISH("<summary>")
  */
 object ActionOpcodeParser {
 
-    private val tapRegex = Regex("""TAP\(\s*#?(\d+)\s*\)""", RegexOption.IGNORE_CASE)
-    private val tapPctRegex = Regex("""TAP_PCT\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\)""", RegexOption.IGNORE_CASE)
-    private val tapXyRegex = Regex("""TAP_XY\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\)""", RegexOption.IGNORE_CASE)
-    private val longPressRegex = Regex("""LONG_PRESS\(\s*#?(\d+)\s*\)""", RegexOption.IGNORE_CASE)
-    private val typeRegex = Regex("""TYPE\(\s*#?(\d+)\s*,\s*"([^"]*)"\s*\)""", RegexOption.IGNORE_CASE)
-    private val openAppRegex = Regex("""OPEN_APP\(\s*"([^"]+)"\s*\)""", RegexOption.IGNORE_CASE)
-    private val swipeRegex = Regex("""SWIPE\(\s*(UP|DOWN|LEFT|RIGHT)\s*\)""", RegexOption.IGNORE_CASE)
-    private val finishRegex = Regex("""FINISH\(\s*"([^"]*)"\s*\)""", RegexOption.IGNORE_CASE)
+    private val tapRegex = Regex("""\bTAP\(\s*#?(\d+)\s*\)""", RegexOption.IGNORE_CASE)
+    private val tapPctRegex = Regex("""\bTAP_PCT\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\)""", RegexOption.IGNORE_CASE)
+    private val tapXyRegex = Regex("""\bTAP_XY\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\)""", RegexOption.IGNORE_CASE)
+    private val longPressRegex = Regex("""\bLONG_PRESS\(\s*#?(\d+)\s*\)""", RegexOption.IGNORE_CASE)
+    private val longPressPctRegex = Regex("""\bLONG_PRESS_PCT\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\)""", RegexOption.IGNORE_CASE)
+    private val typeSubmitRegex = Regex("""\bTYPE_SUBMIT\(\s*#?(\d+)\s*,\s*"([^"]*)"\s*\)""", RegexOption.IGNORE_CASE)
+    private val typeRegex = Regex("""\bTYPE\(\s*#?(\d+)\s*,\s*"([^"]*)"\s*\)""", RegexOption.IGNORE_CASE)
+    private val copyRegex = Regex("""\bCOPY\(\s*#?(\d+)\s*\)""", RegexOption.IGNORE_CASE)
+    private val pasteRegex = Regex("""\bPASTE\(\s*#?(\d+)\s*\)""", RegexOption.IGNORE_CASE)
+    private val openAppRegex = Regex("""\bOPEN_APP\(\s*"([^"]+)"\s*\)""", RegexOption.IGNORE_CASE)
+    private val swipeRegex = Regex("""\bSWIPE\(\s*(UP|DOWN|LEFT|RIGHT)\s*\)""", RegexOption.IGNORE_CASE)
+    private val askUserRegex = Regex("""\bASK_USER\(\s*"([^"]+)"\s*\)""", RegexOption.IGNORE_CASE)
+    private val finishRegex = Regex("""\bFINISH\(\s*"([^"]*)"\s*\)""", RegexOption.IGNORE_CASE)
+    private val inspectCropRegex = Regex(
+        """\bINSPECT\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val enterRegex = Regex("""\bENTER\(\s*\)""", RegexOption.IGNORE_CASE)
+    private val notificationsRegex = Regex("""\bNOTIFICATIONS\(\s*\)""", RegexOption.IGNORE_CASE)
+    private val quickSettingsRegex = Regex("""\bQUICK_SETTINGS\(\s*\)""", RegexOption.IGNORE_CASE)
+    private val hideKeyboardRegex = Regex("""\bHIDE_KEYBOARD\(\s*\)""", RegexOption.IGNORE_CASE)
     private val backRegex = Regex("""\bBACK\(\s*\)""", RegexOption.IGNORE_CASE)
     private val homeRegex = Regex("""\bHOME\(\s*\)""", RegexOption.IGNORE_CASE)
     private val recentsRegex = Regex("""\bRECENTS\(\s*\)""", RegexOption.IGNORE_CASE)
@@ -41,14 +54,24 @@ object ActionOpcodeParser {
     fun extractOpcodeFromRaw(raw: String): String? {
         val cleaned = raw.replace("```", " ").trim()
         val matchers = listOf(
+            typeSubmitRegex,
             typeRegex,
+            longPressPctRegex,
+            longPressRegex,
             tapPctRegex,
             tapXyRegex,
             tapRegex,
-            longPressRegex,
+            copyRegex,
+            pasteRegex,
             openAppRegex,
             swipeRegex,
+            askUserRegex,
             finishRegex,
+            inspectCropRegex,
+            enterRegex,
+            notificationsRegex,
+            quickSettingsRegex,
+            hideKeyboardRegex,
             backRegex,
             homeRegex,
             recentsRegex,
@@ -63,19 +86,73 @@ object ActionOpcodeParser {
     fun parse(rawOpcode: String, obs: ScreenObservation): ActionProposal {
         val line = extractOpcodeFromRaw(rawOpcode) ?: rawOpcode.trim()
 
-        tapRegex.find(line)?.let { m ->
+        typeSubmitRegex.find(line)?.let { m ->
             val nodeId = m.groupValues[1].toInt()
+            val text = m.groupValues[2].replace("\\\"", "\"")
             val node = obs.nodes.firstOrNull { it.nodeId == nodeId }
-            val label = node?.displayLabel() ?: "#$nodeId"
             return ActionProposal(
-                kind = ActionKind.TAP,
+                kind = ActionKind.TYPE_AND_SUBMIT,
                 sourceFrameId = obs.frameId,
                 displayGeneration = obs.displayGeneration,
                 steeringRevision = obs.steeringRevision,
                 targetNodeId = nodeId,
                 targetBounds = node?.bounds,
-                humanReadableSummary = "Tap \"$label\"",
-                spokenUpdate = "Tapping $label.",
+                textToType = text,
+                humanReadableSummary = "Type & search \"$text\"",
+            )
+        }
+
+        typeRegex.find(line)?.let { m ->
+            val nodeId = m.groupValues[1].toInt()
+            val text = m.groupValues[2].replace("\\\"", "\"")
+            val node = obs.nodes.firstOrNull { it.nodeId == nodeId }
+            return ActionProposal(
+                kind = ActionKind.TYPE,
+                sourceFrameId = obs.frameId,
+                displayGeneration = obs.displayGeneration,
+                steeringRevision = obs.steeringRevision,
+                targetNodeId = nodeId,
+                targetBounds = node?.bounds,
+                textToType = text,
+                humanReadableSummary = "Type \"$text\"",
+            )
+        }
+
+        longPressPctRegex.find(line)?.let { m ->
+            val xNorm = m.groupValues[1].toFloat().coerceIn(0f, 1000f)
+            val yNorm = m.groupValues[2].toFloat().coerceIn(0f, 1000f)
+            val px = (xNorm / 1000f) * obs.screenWidthPx
+            val py = (yNorm / 1000f) * obs.screenHeightPx
+            val half = 48
+            return ActionProposal(
+                kind = ActionKind.LONG_PRESS,
+                sourceFrameId = obs.frameId,
+                displayGeneration = obs.displayGeneration,
+                steeringRevision = obs.steeringRevision,
+                targetPointX = px,
+                targetPointY = py,
+                targetBounds = UiRect(
+                    left = (px - half).toInt().coerceAtLeast(0),
+                    top = (py - half).toInt().coerceAtLeast(0),
+                    right = (px + half).toInt().coerceAtMost(obs.screenWidthPx),
+                    bottom = (py + half).toInt().coerceAtMost(obs.screenHeightPx),
+                ),
+                humanReadableSummary = "Long press target",
+            )
+        }
+
+        longPressRegex.find(line)?.let { m ->
+            val nodeId = m.groupValues[1].toInt()
+            val node = obs.nodes.firstOrNull { it.nodeId == nodeId }
+            val label = node?.displayLabel() ?: "#$nodeId"
+            return ActionProposal(
+                kind = ActionKind.LONG_PRESS,
+                sourceFrameId = obs.frameId,
+                displayGeneration = obs.displayGeneration,
+                steeringRevision = obs.steeringRevision,
+                targetNodeId = nodeId,
+                targetBounds = node?.bounds,
+                humanReadableSummary = "Long press \"$label\"",
             )
         }
 
@@ -100,7 +177,6 @@ object ActionOpcodeParser {
                 targetPointY = py,
                 targetBounds = rect,
                 humanReadableSummary = "Tap visual target",
-                spokenUpdate = "Tapping target.",
             )
         }
 
@@ -122,40 +198,50 @@ object ActionOpcodeParser {
                     bottom = (y + half).toInt().coerceAtMost(obs.screenHeightPx),
                 ),
                 humanReadableSummary = "Tap at (${x.toInt()}, ${y.toInt()})",
-                spokenUpdate = "Tapping target.",
             )
         }
 
-        longPressRegex.find(line)?.let { m ->
+        tapRegex.find(line)?.let { m ->
             val nodeId = m.groupValues[1].toInt()
             val node = obs.nodes.firstOrNull { it.nodeId == nodeId }
             val label = node?.displayLabel() ?: "#$nodeId"
             return ActionProposal(
-                kind = ActionKind.LONG_PRESS,
+                kind = ActionKind.TAP,
                 sourceFrameId = obs.frameId,
                 displayGeneration = obs.displayGeneration,
                 steeringRevision = obs.steeringRevision,
                 targetNodeId = nodeId,
                 targetBounds = node?.bounds,
-                humanReadableSummary = "Long press \"$label\"",
-                spokenUpdate = "Holding $label.",
+                humanReadableSummary = "Tap \"$label\"",
             )
         }
 
-        typeRegex.find(line)?.let { m ->
+        copyRegex.find(line)?.let { m ->
             val nodeId = m.groupValues[1].toInt()
-            val text = m.groupValues[2].replace("\\\"", "\"")
             val node = obs.nodes.firstOrNull { it.nodeId == nodeId }
+            val label = node?.displayLabel() ?: "#$nodeId"
             return ActionProposal(
-                kind = ActionKind.TYPE,
+                kind = ActionKind.COPY_NODE,
                 sourceFrameId = obs.frameId,
                 displayGeneration = obs.displayGeneration,
                 steeringRevision = obs.steeringRevision,
                 targetNodeId = nodeId,
                 targetBounds = node?.bounds,
-                textToType = text,
-                humanReadableSummary = "Type \"$text\"",
-                spokenUpdate = "Typing that in.",
+                humanReadableSummary = "Copy \"$label\"",
+            )
+        }
+
+        pasteRegex.find(line)?.let { m ->
+            val nodeId = m.groupValues[1].toInt()
+            val node = obs.nodes.firstOrNull { it.nodeId == nodeId }
+            return ActionProposal(
+                kind = ActionKind.PASTE_INTO_NODE,
+                sourceFrameId = obs.frameId,
+                displayGeneration = obs.displayGeneration,
+                steeringRevision = obs.steeringRevision,
+                targetNodeId = nodeId,
+                targetBounds = node?.bounds,
+                humanReadableSummary = "Paste clipboard text",
             )
         }
 
@@ -168,7 +254,6 @@ object ActionOpcodeParser {
                 steeringRevision = obs.steeringRevision,
                 packageName = app,
                 humanReadableSummary = "Open $app",
-                spokenUpdate = "Opening $app.",
             )
         }
 
@@ -181,7 +266,19 @@ object ActionOpcodeParser {
                 steeringRevision = obs.steeringRevision,
                 swipeDirection = dir,
                 humanReadableSummary = "Swipe ${dir.name.lowercase()}",
-                spokenUpdate = "Scrolling ${dir.name.lowercase()}.",
+            )
+        }
+
+        askUserRegex.find(line)?.let { m ->
+            val question = m.groupValues[1].trim()
+            return ActionProposal(
+                kind = ActionKind.ASK_USER,
+                sourceFrameId = obs.frameId,
+                displayGeneration = obs.displayGeneration,
+                steeringRevision = obs.steeringRevision,
+                questionForUser = question,
+                humanReadableSummary = "Ask: $question",
+                spokenUpdate = question,
             )
         }
 
@@ -197,6 +294,63 @@ object ActionOpcodeParser {
             )
         }
 
+        inspectCropRegex.find(line)?.let { m ->
+            val x1 = ((m.groupValues[1].toFloat().coerceIn(0f, 1000f) / 1000f) * obs.screenWidthPx).toInt()
+            val y1 = ((m.groupValues[2].toFloat().coerceIn(0f, 1000f) / 1000f) * obs.screenHeightPx).toInt()
+            val x2 = ((m.groupValues[3].toFloat().coerceIn(0f, 1000f) / 1000f) * obs.screenWidthPx).toInt()
+            val y2 = ((m.groupValues[4].toFloat().coerceIn(0f, 1000f) / 1000f) * obs.screenHeightPx).toInt()
+            val crop = UiRect(
+                left = minOf(x1, x2),
+                top = minOf(y1, y2),
+                right = maxOf(x1, x2).coerceAtLeast(minOf(x1, x2) + 80),
+                bottom = maxOf(y1, y2).coerceAtLeast(minOf(y1, y2) + 80),
+            )
+            return ActionProposal(
+                kind = ActionKind.REQUEST_INSPECTION,
+                sourceFrameId = obs.frameId,
+                displayGeneration = obs.displayGeneration,
+                steeringRevision = obs.steeringRevision,
+                inspectCropBounds = crop,
+                humanReadableSummary = "Zooming in to inspect screen",
+            )
+        }
+
+        if (enterRegex.containsMatchIn(line)) {
+            return ActionProposal(
+                kind = ActionKind.PRESS_ENTER,
+                sourceFrameId = obs.frameId,
+                displayGeneration = obs.displayGeneration,
+                steeringRevision = obs.steeringRevision,
+                humanReadableSummary = "Press Enter / Search",
+            )
+        }
+        if (notificationsRegex.containsMatchIn(line)) {
+            return ActionProposal(
+                kind = ActionKind.OPEN_NOTIFICATIONS,
+                sourceFrameId = obs.frameId,
+                displayGeneration = obs.displayGeneration,
+                steeringRevision = obs.steeringRevision,
+                humanReadableSummary = "Open notifications",
+            )
+        }
+        if (quickSettingsRegex.containsMatchIn(line)) {
+            return ActionProposal(
+                kind = ActionKind.OPEN_QUICK_SETTINGS,
+                sourceFrameId = obs.frameId,
+                displayGeneration = obs.displayGeneration,
+                steeringRevision = obs.steeringRevision,
+                humanReadableSummary = "Open Quick Settings",
+            )
+        }
+        if (hideKeyboardRegex.containsMatchIn(line)) {
+            return ActionProposal(
+                kind = ActionKind.HIDE_KEYBOARD,
+                sourceFrameId = obs.frameId,
+                displayGeneration = obs.displayGeneration,
+                steeringRevision = obs.steeringRevision,
+                humanReadableSummary = "Hide keyboard",
+            )
+        }
         if (backRegex.containsMatchIn(line)) {
             return ActionProposal(
                 kind = ActionKind.BACK,
@@ -204,7 +358,6 @@ object ActionOpcodeParser {
                 displayGeneration = obs.displayGeneration,
                 steeringRevision = obs.steeringRevision,
                 humanReadableSummary = "Go back",
-                spokenUpdate = "Going back.",
             )
         }
         if (homeRegex.containsMatchIn(line)) {
@@ -214,7 +367,6 @@ object ActionOpcodeParser {
                 displayGeneration = obs.displayGeneration,
                 steeringRevision = obs.steeringRevision,
                 humanReadableSummary = "Go to Home screen",
-                spokenUpdate = "Going home.",
             )
         }
         if (recentsRegex.containsMatchIn(line)) {

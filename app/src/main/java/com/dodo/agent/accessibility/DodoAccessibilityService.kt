@@ -66,7 +66,9 @@ class DodoAccessibilityService : AccessibilityService() {
         activeInstance.set(this)
         DodoStateBus.setAccessibilityEnabled(true)
 
-        val appPrefs = (application as? DodoApplication)?.preferences
+        val dodoApp = application as? DodoApplication
+        val appPrefs = dodoApp?.preferences
+        val memStore = dodoApp?.memoryStore
         perception = ScreenPerceptionEngine(this, inputGuard)
         checkpointStore = TaskCheckpointStore(this)
         governor = ThermalMemoryGovernor(this)
@@ -82,6 +84,7 @@ class DodoAccessibilityService : AccessibilityService() {
             voiceController = voiceController,
             checkpointStore = checkpointStore,
             preferences = appPrefs,
+            memoryStore = memStore,
         )
 
         inferenceClient.bind()
@@ -159,6 +162,9 @@ class DodoAccessibilityService : AccessibilityService() {
             ActionKind.TAP,
             ActionKind.LONG_PRESS,
             ActionKind.TYPE,
+            ActionKind.TYPE_AND_SUBMIT,
+            ActionKind.COPY_NODE,
+            ActionKind.PASTE_INTO_NODE,
         )
         val expectedGen = if (requiresStrictDisplayGen) {
             obs.displayGeneration
@@ -175,19 +181,45 @@ class DodoAccessibilityService : AccessibilityService() {
                 ActionKind.BACK -> ActionExecResult(performGlobalAction(GLOBAL_ACTION_BACK), detail = "Back")
                 ActionKind.HOME -> ActionExecResult(performGlobalAction(GLOBAL_ACTION_HOME), detail = "Home")
                 ActionKind.RECENTS -> ActionExecResult(performGlobalAction(GLOBAL_ACTION_RECENTS), detail = "Recents")
+                ActionKind.OPEN_NOTIFICATIONS -> ActionExecResult(
+                    performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS),
+                    detail = "Opened notifications",
+                )
+                ActionKind.OPEN_QUICK_SETTINGS -> ActionExecResult(
+                    performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS),
+                    detail = "Opened Quick Settings",
+                )
+                ActionKind.HIDE_KEYBOARD -> ActionExecResult(
+                    runCatching { softKeyboardController.setShowMode(SHOW_MODE_HIDDEN); true }.getOrDefault(false) ||
+                        performGlobalAction(GLOBAL_ACTION_BACK),
+                    detail = "Hid keyboard",
+                )
                 ActionKind.OPEN_APP -> launchAppByNameOrPackage(this, proposal.packageName.orEmpty())
                 ActionKind.TAP -> executeTap(proposal)
                 ActionKind.LONG_PRESS -> executeLongPress(proposal)
-                ActionKind.TYPE -> executeType(proposal)
+                ActionKind.TYPE -> executeType(proposal, submitAfter = false)
+                ActionKind.TYPE_AND_SUBMIT -> executeType(proposal, submitAfter = true)
+                ActionKind.PRESS_ENTER -> executePressEnter()
+                ActionKind.COPY_NODE -> executeCopyNode(proposal, obs)
+                ActionKind.PASTE_INTO_NODE -> executePasteIntoNode(proposal)
                 ActionKind.SWIPE -> executeSwipe(proposal.swipeDirection ?: SwipeDirection.UP)
                 ActionKind.WAIT -> ActionExecResult(true, detail = "Waited")
-                ActionKind.REQUEST_INSPECTION, ActionKind.FINISH -> ActionExecResult(true)
+                ActionKind.REQUEST_INSPECTION, ActionKind.ASK_USER, ActionKind.FINISH -> ActionExecResult(true)
             }
         } catch (t: Throwable) {
             ActionExecResult(succeeded = false, detail = "Action error: ${t.localizedMessage ?: "unknown"}")
         } finally {
             inputGuard.endAgentAction()
         }
+    }
+
+    fun readClipboardPreview(): String? {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager ?: return null
+        val clip = runCatching { cm.primaryClip }.getOrNull() ?: return null
+        if (clip.itemCount <= 0) return null
+        val raw = runCatching { clip.getItemAt(0).coerceToText(this)?.toString() }.getOrNull()?.trim()
+        if (raw.isNullOrBlank()) return null
+        return com.dodo.agent.safety.SafetyPolicyGate.sanitizeScreenText(raw)?.take(140)
     }
 
     private suspend fun executeTap(proposal: ActionProposal): ActionExecResult {
@@ -216,6 +248,13 @@ class DodoAccessibilityService : AccessibilityService() {
     }
 
     private suspend fun executeLongPress(proposal: ActionProposal): ActionExecResult {
+        val root = runCatching { rootInActiveWindow }.getOrNull()
+        if (proposal.targetNodeId != null && root != null) {
+            val node = perception.findNodeForExecution(root, proposal.targetNodeId)
+            if (node != null && runCatching { node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK) }.getOrDefault(false)) {
+                return ActionExecResult(true, detail = "Long-pressed node #${proposal.targetNodeId}")
+            }
+        }
         val x = proposal.targetPointX ?: proposal.targetBounds?.centerX
             ?: return ActionExecResult(false, detail = "No long-press target")
         val y = proposal.targetPointY ?: proposal.targetBounds?.centerY
@@ -224,7 +263,7 @@ class DodoAccessibilityService : AccessibilityService() {
         return ActionExecResult(ok, detail = "Long-pressed (${x.toInt()}, ${y.toInt()})")
     }
 
-    private suspend fun executeType(proposal: ActionProposal): ActionExecResult {
+    private suspend fun executeType(proposal: ActionProposal, submitAfter: Boolean): ActionExecResult {
         val text = proposal.textToType ?: return ActionExecResult(false, detail = "Empty text")
         val root = runCatching { rootInActiveWindow }.getOrNull()
             ?: return ActionExecResult(false, detail = "No active window")
@@ -233,16 +272,56 @@ class DodoAccessibilityService : AccessibilityService() {
             ?: runCatching { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
             ?: return ActionExecResult(false, detail = "No editable field found")
 
+        runCatching { target.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
         runCatching { target.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
         val ok = runCatching { target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }.getOrDefault(false)
+        if (ok && submitAfter) {
+            runCatching {
+                target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            }
+        }
         return ActionExecResult(
             succeeded = ok,
             partialTypedChars = if (ok) text.length else 0,
-            detail = if (ok) "Typed ${text.length} chars" else "ACTION_SET_TEXT rejected",
+            detail = when {
+                !ok -> "ACTION_SET_TEXT rejected"
+                submitAfter -> "Typed & submitted \"$text\""
+                else -> "Typed ${text.length} chars"
+            },
         )
+    }
+
+    private fun executePressEnter(): ActionExecResult {
+        val root = runCatching { rootInActiveWindow }.getOrNull()
+            ?: return ActionExecResult(false, detail = "No active window")
+        val focused = runCatching { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
+            ?: return ActionExecResult(false, detail = "No focused text field")
+        val ok = runCatching {
+            focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        }.getOrDefault(false)
+        return ActionExecResult(ok, detail = if (ok) "Pressed Enter" else "Enter action unavailable")
+    }
+
+    private fun executeCopyNode(proposal: ActionProposal, obs: ScreenObservation): ActionExecResult {
+        val node = obs.nodes.firstOrNull { it.nodeId == proposal.targetNodeId }
+        val text = node?.text?.takeIf { it.isNotBlank() } ?: node?.contentDescription?.takeIf { it.isNotBlank() }
+            ?: return ActionExecResult(false, detail = "Nothing to copy from #${proposal.targetNodeId}")
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            ?: return ActionExecResult(false, detail = "Clipboard unavailable")
+        cm.setPrimaryClip(android.content.ClipData.newPlainText("Dodo Copy", text))
+        return ActionExecResult(true, detail = "Copied \"${text.take(40)}\"")
+    }
+
+    private suspend fun executePasteIntoNode(proposal: ActionProposal): ActionExecResult {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            ?: return ActionExecResult(false, detail = "Clipboard unavailable")
+        val clipText = runCatching { cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString() }.getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?: return ActionExecResult(false, detail = "Clipboard is empty")
+        return executeType(proposal.copy(textToType = clipText), submitAfter = false)
     }
 
     private suspend fun executeSwipe(direction: SwipeDirection): ActionExecResult {
@@ -297,6 +376,12 @@ class DodoAccessibilityService : AccessibilityService() {
     fun triggerVoiceToggle() {
         if (::voiceController.isInitialized) {
             voiceController.toggleActiveListening()
+        }
+    }
+
+    fun triggerWakeWordListen() {
+        if (::voiceController.isInitialized) {
+            voiceController.onWakeWordDetected()
         }
     }
 

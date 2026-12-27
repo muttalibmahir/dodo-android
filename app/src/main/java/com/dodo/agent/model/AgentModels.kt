@@ -88,12 +88,20 @@ enum class ActionKind {
     LONG_PRESS,
     SWIPE,
     TYPE,
+    TYPE_AND_SUBMIT,
+    PRESS_ENTER,
+    COPY_NODE,
+    PASTE_INTO_NODE,
     OPEN_APP,
     BACK,
     HOME,
     RECENTS,
+    OPEN_NOTIFICATIONS,
+    OPEN_QUICK_SETTINGS,
+    HIDE_KEYBOARD,
     WAIT,
     REQUEST_INSPECTION,
+    ASK_USER,
     FINISH,
 }
 
@@ -117,9 +125,11 @@ data class ActionProposal(
     val targetPointX: Float? = null,
     val targetPointY: Float? = null,
     val targetBounds: UiRect? = null,
+    val inspectCropBounds: UiRect? = null,
     val textToType: String? = null,
     val packageName: String? = null,
     val swipeDirection: SwipeDirection? = null,
+    val questionForUser: String? = null,
     val sensitivity: SensitivityCategory = SensitivityCategory.SAFE,
     val humanReadableSummary: String,
     val spokenUpdate: String? = null,
@@ -154,6 +164,7 @@ enum class AgentPhase {
     OBSERVING,
     PLANNING,
     AWAITING_CONFIRMATION,
+    AWAITING_USER_ANSWER,
     ACTING,
     VERIFYING,
     SPEAKING,
@@ -169,6 +180,12 @@ data class PendingConfirmation(
     val boundDisplayGeneration: Long,
     val boundSteeringRevision: Long,
     val reason: String,
+)
+
+data class PendingClarification(
+    val clarificationId: String = UUID.randomUUID().toString(),
+    val question: String,
+    val createdAtMs: Long = System.currentTimeMillis(),
 )
 
 data class LiveStepEvent(
@@ -214,6 +231,7 @@ data class LiveAgentState(
     val activeModelId: String = "unloaded",
     val isModelLoading: Boolean = false,
     val pendingConfirmation: PendingConfirmation? = null,
+    val pendingClarification: PendingClarification? = null,
     val recentEvents: List<LiveStepEvent> = emptyList(),
     val conversationTurns: List<TaskTurn> = emptyList(),
 ) {
@@ -222,6 +240,7 @@ data class LiveAgentState(
             AgentPhase.OBSERVING,
             AgentPhase.PLANNING,
             AgentPhase.AWAITING_CONFIRMATION,
+            AgentPhase.AWAITING_USER_ANSWER,
             AgentPhase.ACTING,
             AgentPhase.VERIFYING,
             AgentPhase.SPEAKING,
@@ -246,12 +265,15 @@ data class TaskCheckpoint(
     val status: String,
     val lastProposalId: String?,
     val recentSteps: List<StepRecord>,
+    val subGoals: List<String> = emptyList(),
+    val currentSubGoalIndex: Int = 0,
+    val userClarifications: List<String> = emptyList(),
     val updatedAtMs: Long = System.currentTimeMillis(),
 ) {
-    fun toCompactHistory(limit: Int = 5): String {
+    fun toCompactHistory(limit: Int = 6): String {
         if (recentSteps.isEmpty()) return "NONE"
         return recentSteps.takeLast(limit).joinToString("\n") {
-            "step ${it.stepIndex}: ${it.actionSummary} [${if (it.verified) "OK" else "RETRY"}]"
+            "step ${it.stepIndex}: ${it.actionSummary} [${if (it.verified) "OK" else "FAILED"}]"
         }
     }
 }

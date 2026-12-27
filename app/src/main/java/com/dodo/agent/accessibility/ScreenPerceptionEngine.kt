@@ -42,11 +42,16 @@ class ScreenPerceptionEngine(
     suspend fun captureObservation(
         includeScreenshot: Boolean,
         maxVisualTiles: Int = 128,
+        inspectCropRect: UiRect? = null,
+        annotateSetOfMark: Boolean = true,
     ): ScreenObservation = withContext(Dispatchers.Default) {
         val frameId = inputGuard.nextFrameId()
         val displayGen = inputGuard.currentDisplayGeneration()
         val steeringRev = inputGuard.currentSteeringRevision()
         val nowMs = SystemClock.elapsedRealtime()
+        val dm = service.resources.displayMetrics
+        val screenW = dm.widthPixels.coerceAtLeast(1)
+        val screenH = dm.heightPixels.coerceAtLeast(1)
 
         val root = runCatching { service.rootInActiveWindow }.getOrNull()
         val packageName = runCatching { root?.packageName?.toString().orEmpty() }.getOrDefault("")
@@ -62,6 +67,8 @@ class ScreenPerceptionEngine(
                 focusedFieldText = null,
                 isSecureOrBlocked = true,
                 blockReason = "Protected app",
+                screenWidthPx = screenW,
+                screenHeightPx = screenH,
             )
         }
 
@@ -86,7 +93,7 @@ class ScreenPerceptionEngine(
         var secureFlagDetected = false
 
         val canTakeScreenshot = includeScreenshot &&
-            (nowMs - lastScreenshotElapsedMs.get() >= MIN_SCREENSHOT_INTERVAL_MS)
+            (inspectCropRect != null || nowMs - lastScreenshotElapsedMs.get() >= MIN_SCREENSHOT_INTERVAL_MS)
 
         if (canTakeScreenshot) {
             lastScreenshotElapsedMs.set(nowMs)
@@ -98,20 +105,38 @@ class ScreenPerceptionEngine(
                     if (isMostlyBlankBlackFrame(bmp)) {
                         secureFlagDetected = true
                     } else {
+                        val regionBmp = if (inspectCropRect != null && !inspectCropRect.isEmpty) {
+                            VisualSetOfMarkAnnotator.cropRegion(bmp, inspectCropRect, screenW, screenH)
+                        } else {
+                            bmp
+                        }
                         val meta = TileBudgetScaler.computeScaledSize(
-                            sourceWidth = bmp.width,
-                            sourceHeight = bmp.height,
+                            sourceWidth = regionBmp.width,
+                            sourceHeight = regionBmp.height,
                             patchSize = 32,
                             maxTiles = maxVisualTiles,
                         )
                         if (meta != null) {
-                            val scaled = Bitmap.createScaledBitmap(bmp, meta.scaledWidth, meta.scaledHeight, true)
+                            val scaled = Bitmap.createScaledBitmap(regionBmp, meta.scaledWidth, meta.scaledHeight, true)
+                            val finalBmp = if (annotateSetOfMark && snapshots.isNotEmpty()) {
+                                VisualSetOfMarkAnnotator.annotateBitmap(
+                                    source = scaled,
+                                    nodes = snapshots,
+                                    screenWidthPx = screenW,
+                                    screenHeightPx = screenH,
+                                    cropRectInScreen = inspectCropRect,
+                                )
+                            } else {
+                                scaled
+                            }
                             val baos = ByteArrayOutputStream()
-                            scaled.compress(Bitmap.CompressFormat.JPEG, 72, baos)
-                            if (scaled !== bmp) scaled.recycle()
+                            finalBmp.compress(Bitmap.CompressFormat.JPEG, 76, baos)
+                            if (finalBmp !== scaled) finalBmp.recycle()
+                            if (scaled !== regionBmp && scaled !== bmp) scaled.recycle()
                             tileMeta = meta
                             jpegBytes = baos.toByteArray()
                         }
+                        if (regionBmp !== bmp) regionBmp.recycle()
                     }
                 } catch (_: Throwable) {
                     // Never crash on malformed hardware buffer / OOM during screenshot processing
@@ -121,7 +146,6 @@ class ScreenPerceptionEngine(
             }
         }
 
-        val dm = service.resources.displayMetrics
         ScreenObservation(
             frameId = frameId,
             displayGeneration = displayGen,
@@ -134,8 +158,8 @@ class ScreenPerceptionEngine(
             blockReason = if (secureFlagDetected) "FLAG_SECURE screen detected" else null,
             frameTileMeta = tileMeta,
             compressedJpegBytes = jpegBytes,
-            screenWidthPx = dm.widthPixels.coerceAtLeast(1),
-            screenHeightPx = dm.heightPixels.coerceAtLeast(1),
+            screenWidthPx = screenW,
+            screenHeightPx = screenH,
         )
     }
 

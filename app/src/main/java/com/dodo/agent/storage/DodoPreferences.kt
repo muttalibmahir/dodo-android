@@ -12,6 +12,8 @@ data class DodoUserSettings(
     val continuousBargeInEnabled: Boolean = true,
     val confirmSensitiveActions: Boolean = true,
     val autoUnloadWhenIdle: Boolean = true,
+    val earconsEnabled: Boolean = true,
+    val autoDismissPopups: Boolean = true,
 )
 
 class DodoPreferences(context: Context) {
@@ -27,6 +29,8 @@ class DodoPreferences(context: Context) {
         continuousBargeInEnabled = prefs.getBoolean(KEY_BARGE_IN, true),
         confirmSensitiveActions = prefs.getBoolean(KEY_CONFIRM_SENSITIVE, true),
         autoUnloadWhenIdle = prefs.getBoolean(KEY_AUTO_UNLOAD, true),
+        earconsEnabled = prefs.getBoolean(KEY_EARCONS, true),
+        autoDismissPopups = prefs.getBoolean(KEY_AUTO_DISMISS_POPUPS, true),
     )
 
     fun update(transform: (DodoUserSettings) -> DodoUserSettings) {
@@ -38,6 +42,8 @@ class DodoPreferences(context: Context) {
             .putBoolean(KEY_BARGE_IN, next.continuousBargeInEnabled)
             .putBoolean(KEY_CONFIRM_SENSITIVE, next.confirmSensitiveActions)
             .putBoolean(KEY_AUTO_UNLOAD, next.autoUnloadWhenIdle)
+            .putBoolean(KEY_EARCONS, next.earconsEnabled)
+            .putBoolean(KEY_AUTO_DISMISS_POPUPS, next.autoDismissPopups)
             .apply()
         _settings.value = next
     }
@@ -53,5 +59,7 @@ class DodoPreferences(context: Context) {
         private const val KEY_BARGE_IN = "continuous_barge_in_enabled"
         private const val KEY_CONFIRM_SENSITIVE = "confirm_sensitive_actions"
         private const val KEY_AUTO_UNLOAD = "auto_unload_when_idle"
+        private const val KEY_EARCONS = "earcons_enabled"
+        private const val KEY_AUTO_DISMISS_POPUPS = "auto_dismiss_popups"
     }
 }

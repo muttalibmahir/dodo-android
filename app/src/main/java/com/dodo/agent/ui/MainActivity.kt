@@ -119,6 +119,7 @@ private fun DodoRootApp(app: DodoApplication) {
             DodoRoute.SETTINGS -> DodoSettingsScreen(
                 preferences = app.preferences,
                 modelManager = app.modelManager,
+                memoryStore = app.memoryStore,
                 onBack = { route = DodoRoute.HOME },
                 onOpenModelManager = { route = DodoRoute.MODELS_MANAGE },
                 onReplayIntro = {

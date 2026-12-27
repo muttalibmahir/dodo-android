@@ -139,6 +139,7 @@ class NaturalVoiceController(
         }
 
         isListening.set(true)
+        DodoEarcons.playListenStart()
         DodoStateBus.setVoiceStatus(
             wakeWordListening = DodoStateBus.state.value.isWakeWordListening,
             voiceCapturing = true,
@@ -259,6 +260,21 @@ class NaturalVoiceController(
 
     private fun dispatchRecognizedUtterance(text: String) {
         val current = DodoStateBus.state.value
+
+        // If Dodo asked a clarification question, route the user's answer right back into the waiting step!
+        current.pendingClarification?.let { pending ->
+            inputGuard.onVoiceBargeInEnd()
+            val stopCheck = InterruptionIntentClassifier.classify(text, isTaskActive = true, isAwaitingConfirmation = false)
+            if (stopCheck is InterruptionIntent.HardStop) {
+                stopSpeakingImmediately()
+                inputGuard.triggerHardStop()
+                DodoStateBus.emitCommand(UserCommandEvent.RequestHardStop)
+            } else {
+                DodoStateBus.emitCommand(UserCommandEvent.ClarificationAnswer(pending.clarificationId, text))
+            }
+            return
+        }
+
         val intent = InterruptionIntentClassifier.classify(
             rawUtterance = text,
             isTaskActive = current.isTaskActive,

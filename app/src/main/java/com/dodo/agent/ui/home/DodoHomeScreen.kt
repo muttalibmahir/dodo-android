@@ -309,8 +309,41 @@ fun DodoHomeScreen(
                 }
             }
 
+            // Inline banner when Dodo asks the user a quick clarification question (ASK_USER)
+            state.pendingClarification?.let { clarification ->
+                Surface(
+                    color = DodoColors.Accent.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, DodoColors.Accent.copy(alpha = 0.55f)),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                        Text(
+                            text = "DODO ASKS",
+                            color = DodoColors.Accent,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.8.sp,
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = clarification.question,
+                            color = DodoColors.TextPrimary,
+                            fontSize = 13.5.sp,
+                            lineHeight = 18.sp,
+                        )
+                        Text(
+                            text = "Speak or type your answer below to continue.",
+                            color = DodoColors.TextMuted,
+                            fontSize = 11.5.sp,
+                            modifier = Modifier.padding(top = 3.dp),
+                        )
+                    }
+                }
+            }
+
             val orbPrimary = when (state.phase) {
-                AgentPhase.AWAITING_CONFIRMATION -> DodoColors.Amber
+                AgentPhase.AWAITING_CONFIRMATION, AgentPhase.AWAITING_USER_ANSWER -> DodoColors.Amber
                 AgentPhase.COMPLETED -> DodoColors.Mint
                 AgentPhase.STOPPED, AgentPhase.ERROR, AgentPhase.PAUSED_THERMAL -> DodoColors.Rose
                 else -> DodoColors.Accent
@@ -357,7 +390,7 @@ fun DodoHomeScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    listOf("Open Settings", "Open Camera", "Open Wi-Fi", "Go Home").forEach { sample ->
+                    listOf("Open Settings", "Set timer for 5 minutes", "Open Wi-Fi", "Go Home").forEach { sample ->
                         Surface(
                             color = DodoColors.Surface,
                             shape = RoundedCornerShape(999.dp),
@@ -431,6 +464,12 @@ fun DodoHomeScreen(
 }
 
 private fun submitHomePrompt(context: Context, prompt: String) {
+    // If Dodo is waiting for an answer to ASK_USER, reply directly into the suspended step!
+    DodoStateBus.state.value.pendingClarification?.let { pending ->
+        DodoStateBus.emitCommand(UserCommandEvent.ClarificationAnswer(pending.clarificationId, prompt))
+        return
+    }
+
     val isCurrentlyActive = DodoStateBus.state.value.isTaskActive
     if (!isCurrentlyActive) {
         DodoStateBus.beginConversationTurn(prompt)
@@ -616,7 +655,11 @@ private fun HomeBottomPromptBar(
                 onValueChange = onTextChange,
                 placeholder = {
                     Text(
-                        text = if (state.isTaskActive) "Interrupt, redirect, or type \"stop\"…" else "Ask Dodo anything…",
+                        text = when {
+                            state.pendingClarification != null -> "Reply to Dodo's question…"
+                            state.isTaskActive -> "Interrupt, redirect, or type \"stop\"…"
+                            else -> "Ask Dodo anything…"
+                        },
                         fontSize = 13.5.sp,
                         color = DodoColors.TextMuted,
                     )

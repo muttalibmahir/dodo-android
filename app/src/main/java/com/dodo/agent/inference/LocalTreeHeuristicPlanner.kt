@@ -54,10 +54,13 @@ object LocalTreeHeuristicPlanner {
             }
         }
 
-        // 2. Global navigation & swipes
+        // 2. Global navigation, shades, keyboard & swipes
         if (lower in setOf("go back", "back")) return "BACK()"
         if (lower in setOf("go home", "home", "home screen")) return "HOME()"
         if (lower in setOf("recents", "recent apps")) return "RECENTS()"
+        if (lower in setOf("open notifications", "notifications", "show notifications", "notification shade")) return "NOTIFICATIONS()"
+        if (lower in setOf("open quick settings", "quick settings", "control center")) return "QUICK_SETTINGS()"
+        if (lower in setOf("hide keyboard", "close keyboard", "dismiss keyboard")) return "HIDE_KEYBOARD()"
         if (lower.contains("scroll down") || lower.contains("swipe up")) return "SWIPE(UP)"
         if (lower.contains("scroll up") || lower.contains("swipe down")) return "SWIPE(DOWN)"
         if (lower.contains("swipe left")) return "SWIPE(LEFT)"
@@ -65,19 +68,20 @@ object LocalTreeHeuristicPlanner {
 
         val lines = tree.lineSequence().drop(1).toList()
 
-        // 3. Typing or searching into an editable input node
-        Regex("""^(?:type|enter|write|search(?:\s+for)?)\s+["']?([^"']+)["']?$""").find(lower)?.let { m ->
-            val text = m.groupValues[1].trim()
+        // 3. Typing or searching into an editable input node (auto-submit for "search ...")
+        Regex("""^(type|enter|write|search(?:\s+for)?)\s+["']?([^"']+)["']?$""").find(lower)?.let { m ->
+            val verb = m.groupValues[1].trim()
+            val text = m.groupValues[2].trim()
             val editableNode = lines.firstOrNull { it.contains("E") && it.startsWith("[#") }
                 ?: lines.firstOrNull { it.lowercase().contains("search") && it.startsWith("[#") }
             if (editableNode != null) {
                 val id = Regex("""\[#(\d+)""").find(editableNode)?.groupValues?.get(1)
                 if (id != null) {
                     val escaped = text.replace("\"", "\\\"")
-                    return if (editableNode.contains("E")) {
-                        """TYPE($id, "$escaped")"""
-                    } else {
-                        "TAP($id)"
+                    return when {
+                        editableNode.contains("E") && verb.startsWith("search") -> """TYPE_SUBMIT($id, "$escaped")"""
+                        editableNode.contains("E") -> """TYPE($id, "$escaped")"""
+                        else -> "TAP($id)"
                     }
                 }
             }

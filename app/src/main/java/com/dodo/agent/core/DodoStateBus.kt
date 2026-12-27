@@ -4,6 +4,7 @@ import com.dodo.agent.model.ActionTrailItem
 import com.dodo.agent.model.AgentPhase
 import com.dodo.agent.model.LiveAgentState
 import com.dodo.agent.model.LiveStepEvent
+import com.dodo.agent.model.PendingClarification
 import com.dodo.agent.model.PendingConfirmation
 import com.dodo.agent.model.TaskTurn
 import com.dodo.agent.model.ThermalProfile
@@ -19,6 +20,7 @@ import kotlinx.coroutines.flow.update
 sealed class UserCommandEvent {
     data class SubmitPrompt(val text: String, val fromVoice: Boolean) : UserCommandEvent()
     data class ConfirmationDecision(val proposalId: String, val approved: Boolean) : UserCommandEvent()
+    data class ClarificationAnswer(val clarificationId: String, val answer: String) : UserCommandEvent()
     data object RequestHardStop : UserCommandEvent()
     data object RequestPause : UserCommandEvent()
     data object RequestResume : UserCommandEvent()
@@ -77,7 +79,7 @@ object DodoStateBus {
             } else {
                 last.actions + ActionTrailItem(text = actionText, succeeded = succeeded)
             }
-            val updated = last.copy(actions = updatedActions.takeLast(10))
+            val updated = last.copy(actions = updatedActions.takeLast(12))
             current.copy(conversationTurns = current.conversationTurns.dropLast(1) + updated)
         }
     }
@@ -124,6 +126,10 @@ object DodoStateBus {
 
     fun setPendingConfirmation(confirmation: PendingConfirmation?) {
         _state.update { it.copy(pendingConfirmation = confirmation) }
+    }
+
+    fun setPendingClarification(clarification: PendingClarification?) {
+        _state.update { it.copy(pendingClarification = clarification) }
     }
 
     fun setThermal(profile: ThermalProfile, headroom: Float) {

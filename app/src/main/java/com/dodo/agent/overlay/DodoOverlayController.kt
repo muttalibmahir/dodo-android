@@ -198,7 +198,7 @@ class DodoOverlayController(private val service: AccessibilityService) {
         }
 
         val shouldShowFloatingUi =
-            (state.isTaskActive || state.pendingConfirmation != null || state.isVoiceCapturing) &&
+            (state.isTaskActive || state.pendingConfirmation != null || state.pendingClarification != null || state.isVoiceCapturing) &&
                 !dismissedByUserForCurrentTask
 
         hudView?.updateHighlight(
@@ -215,12 +215,17 @@ class DodoOverlayController(private val service: AccessibilityService) {
             return
         }
 
+        // Auto-open floating prompt box when Dodo asks a clarification question over another app
+        if (state.pendingClarification != null && !isPromptBoxOpen) {
+            openPromptBox()
+        }
+
         // Show floating button when prompt box is closed; hide bubble while prompt box is open
         fabContainer?.visibility = if (isPromptBoxOpen) View.GONE else View.VISIBLE
 
         // Update status dot color on the floating orb
         val phaseColor = when (state.phase) {
-            AgentPhase.AWAITING_CONFIRMATION -> Color.parseColor("#F59E0B")
+            AgentPhase.AWAITING_CONFIRMATION, AgentPhase.AWAITING_USER_ANSWER -> Color.parseColor("#F59E0B")
             AgentPhase.ACTING, AgentPhase.OBSERVING, AgentPhase.PLANNING -> Color.parseColor("#38BDF8")
             AgentPhase.COMPLETED -> Color.parseColor("#34D399")
             AgentPhase.ERROR, AgentPhase.STOPPED, AgentPhase.PAUSED_THERMAL -> Color.parseColor("#EF4444")
@@ -234,12 +239,14 @@ class DodoOverlayController(private val service: AccessibilityService) {
             AgentPhase.ACTING -> "ACTING"
             AgentPhase.VERIFYING -> "VERIFYING"
             AgentPhase.AWAITING_CONFIRMATION -> "CONFIRM"
+            AgentPhase.AWAITING_USER_ANSWER -> "ASK"
             AgentPhase.LISTENING -> "LISTENING"
             AgentPhase.PAUSED_USER -> "PAUSED"
             AgentPhase.PAUSED_THERMAL -> "COOLING"
             else -> "LIVE"
         }
-        val statusLine = "[$phaseTag] ${state.liveStatusText}"
+        val statusLine = state.pendingClarification?.let { "[ASK] ${it.question}" }
+            ?: "[$phaseTag] ${state.liveStatusText}"
         menuStatusView?.text = statusLine
         promptStatusView?.text = statusLine
 
@@ -856,11 +863,16 @@ class DodoOverlayController(private val service: AccessibilityService) {
         val text = promptInput?.text?.toString()?.trim().orEmpty()
         if (text.isNotEmpty()) {
             promptInput?.setText("")
-            if (!DodoStateBus.state.value.isTaskActive) {
-                DodoStateBus.beginConversationTurn(text)
+            val pendingAsk = DodoStateBus.state.value.pendingClarification
+            if (pendingAsk != null) {
+                DodoStateBus.emitCommand(UserCommandEvent.ClarificationAnswer(pendingAsk.clarificationId, text))
+            } else {
+                if (!DodoStateBus.state.value.isTaskActive) {
+                    DodoStateBus.beginConversationTurn(text)
+                }
+                DodoStateBus.pushLiveEvent(AgentPhase.USER_PROMPT, text)
+                DodoStateBus.emitCommand(UserCommandEvent.SubmitPrompt(text = text, fromVoice = false))
             }
-            DodoStateBus.pushLiveEvent(AgentPhase.USER_PROMPT, text)
-            DodoStateBus.emitCommand(UserCommandEvent.SubmitPrompt(text = text, fromVoice = false))
         }
         // Auto-collapse back to the unobtrusive floating button after submitting
         closePromptBox()
