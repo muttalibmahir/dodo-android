@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Dodo</string>
+    <string name="accessibility_service_label">Dodo Hands-Free Assistant</string>
+    <string name="accessibility_service_description">Dodo lets you control your phone completely on-device using voice ("Hey Dodo") or text commands. It reads visible UI elements, shows live actions on screen, and always asks confirmation before sensitive actions like payments, messages, or deletions. Zero data leaves your phone.</string>
+</resources>
