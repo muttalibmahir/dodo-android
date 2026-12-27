@@ -110,27 +110,38 @@ fun DodoHomeScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Column {
-                    Text(
-                        text = "Dodo",
-                        color = DodoColors.TextPrimary,
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = (-0.4).sp,
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    androidx.compose.foundation.Image(
+                        painter = androidx.compose.ui.res.painterResource(id = com.dodo.agent.R.drawable.ic_launcher_foreground),
+                        contentDescription = "Dodo Logo",
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(DodoColors.SurfaceElevated),
                     )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        val dotColor = if (state.isAccessibilityEnabled) DodoColors.Mint else DodoColors.Amber
-                        Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(dotColor))
-                        Spacer(Modifier.width(6.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Column {
                         Text(
-                            text = if (state.isAccessibilityEnabled) {
-                                "On-Device · $selectedModelName"
-                            } else {
-                                "Enable Accessibility in Settings to control apps"
-                            },
-                            color = DodoColors.TextSecondary,
-                            fontSize = 11.5.sp,
+                            text = "Dodo",
+                            color = DodoColors.TextPrimary,
+                            fontSize = 21.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.4).sp,
                         )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            val dotColor = if (state.isAccessibilityEnabled) DodoColors.Mint else DodoColors.Amber
+                            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(dotColor))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = if (state.isAccessibilityEnabled) {
+                                    "On-Device · $selectedModelName"
+                                } else {
+                                    "Enable Accessibility in Settings"
+                                },
+                                color = DodoColors.TextSecondary,
+                                fontSize = 11.5.sp,
+                            )
+                        }
                     }
                 }
 

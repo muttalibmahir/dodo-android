@@ -162,7 +162,7 @@ class DodoVoiceForegroundService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Dodo is ready (100% On-Device)")
             .setContentText("Say \"Hey Dodo\" or use the floating prompt bar.")
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setSmallIcon(com.dodo.agent.R.drawable.ic_dodo_notification)
             .setOngoing(true)
             .setContentIntent(openApp)
             .addAction(android.R.drawable.ic_media_pause, "Stop Task", stopAction)
